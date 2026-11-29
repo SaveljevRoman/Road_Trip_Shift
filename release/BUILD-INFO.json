@@ -1,12 +1,12 @@
 {
-  "version": "0.3.2",
+  "version": "0.3.3",
   "channel": "experimental",
-  "built_at_utc": "2026-11-05T16:30:18Z",
+  "built_at_utc": "2026-11-29T08:03:48Z",
   "tested_game": "American Truck Simulator 1.62.1.1 Windows x64",
-  "tested_exe_sha256": "28CA69A7ECA99519371ADCC3E78B978946AD28CE57332780E9FE4175BE92F6A7",
+  "tested_exe_sha256": "63ECAE85A070934530D9FD971D4D56E5479F1214D7077B403F79B8981C613E08",
   "address_resolution": "instruction_signatures",
   "version_hash_restriction": false,
-  "dll_sha256": "12CDA5D940FBF79B44EEC96B87A3BC791CB73399EDE23BCB1DD1B3D9976A5707",
+  "dll_sha256": "CEA7AC26572D7B77866E46083DAD9CA41F1E13FB1A5C22B84B182D7C2AF0CE1C",
   "native_image_checked": true,
   "native_sites": 20,
   "checks": [
@@ -15,7 +15,7 @@
     "Configured keyboard accelerator with main tap/cancellation semantics and retained analog kickdown",
     "Active profile kept while game.log.txt grows; driving diagnostics kept out of the game log",
     "Cruise guard release on eased load below an ACC-limited target",
-    "Key-binding file reads off the frame thread: blocked read does not stall refresh, request coalescing, stop timeout, synchronous fallback",
+    "Key-binding file reads off the frame thread: blocked read does not stall refresh, request coalescing, stop timeout",
     "Native load reversal only after an observed upshift; post-braking and cruise-resume downshifts teach no ceiling",
     "Main pause/brake/focus cancellation; keyboard kickdown independent of SDK confirmation",
     "Native candidate and actual gear diagnostics",
@@ -33,7 +33,10 @@
     "Native condition and chooser execution",
     "Isolated patch restoration",
     "Telemetry/log lifecycle",
+    "Bounded background log writer and status publication",
+    "Runtime toggle and live INI reload",
+    "Mode notices outside Ford scope",
     "Bounded log rotation and retention"
   ],
-  "driving_validation": "0.2.2 base behavior road-tested; keyboard accelerator input, cruise guard, native HUD appearance/timing and optional engine diagnostics require driving validation"
+  "driving_validation": "Partial driving verification on F-150 and HUD requests on a mod vehicle; comparative grade tests and visual coverage across vehicles remain open"
 }

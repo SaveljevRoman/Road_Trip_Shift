@@ -4,7 +4,7 @@
 
 An experimental Windows x64 plugin for **American Truck Simulator — Road Trip: Ford**, addressing the automatic gearbox's different behavior under cruise control and manual acceleration.
 
-**Current build: 0.3.2 experimental**, tested on ATS 1.62.1.1 (Windows x64). Base kickdown/mode behavior was road-tested in 0.2.2. Keyboard accelerator input, signature resolution and the new cruise gear-hunting protection pass automated checks but still need validation in a new drive. This unofficial project is unaffiliated with SCS Software or Ford.
+**Current build: 0.3.3 experimental**, tested on ATS 1.62.1.1 (Windows x64). Base kickdown/mode behavior was road-tested in 0.2.2. Keyboard accelerator input, signature resolution and the new cruise gear-hunting protection pass automated checks but still need validation in a new drive. This unofficial project is unaffiliated with SCS Software or Ford.
 
 ## The problem this addresses
 
@@ -16,11 +16,11 @@ A second problem can appear under load: the gearbox upshifts, cannot sustain spe
 
 The development build excludes upshifts caused by the guard's own limit from learning. This fixes the progressively lower limit reproduced on F-150 and Bronco in offline tests. Driving validation is pending.
 
-In the 0.3.3 development build, **Ctrl+F10** toggles gearbox intervention and **Ctrl+F11** rereads the live INI settings. ATS displays a Road Trip Shift notification for each action when its native HUD is available. [Shortcut settings](docs/INSTALL.md#settings)
+In 0.3.3, **Ctrl+F10** toggles gearbox intervention and **Ctrl+F11** rereads the live INI settings. ATS displays a Road Trip Shift notification for each action when its native HUD is available. [Shortcut settings](docs/INSTALL.md#settings)
 
 ## Download and install
 
-- **[Installation ZIP](release/road_trip_shift_0.3.2_win64.zip)** — DLL, optional settings, installer, EN/RU instructions and third-party notices.
+- **[Installation ZIP](release/road_trip_shift_0.3.3_win64.zip)** — DLL, optional settings, installer, EN/RU instructions and third-party notices.
 - [DLL alone](release/road_trip_shift.dll) · [SHA-256 checksums](release/SHA256SUMS.txt) · [Build details](release/BUILD-INFO.json)
 - **[Installation guide](docs/INSTALL.md)** · **[Установка на русском](docs/INSTALL_RU.md)**
 

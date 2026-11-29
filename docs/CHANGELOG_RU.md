@@ -2,7 +2,7 @@
 
 [English](CHANGELOG.md) · [План реализации](IMPLEMENTATION_PLAN.md) · [Источники SCS SDK](SDK_REFERENCES.md)
 
-## Unreleased
+## 0.3.3 experimental — 2026-11-29
 
 - Индикатор выбранного режима КПП доступен на любой машине.
 

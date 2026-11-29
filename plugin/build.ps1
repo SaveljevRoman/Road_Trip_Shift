@@ -113,7 +113,7 @@ $info=[ordered]@{
     native_sites=20
     checks=@('Input/mode and cruise-guard logic','SDK vehicle scope and mode provenance','Configured keyboard accelerator with main tap/cancellation semantics and retained analog kickdown',
         'Active profile kept while game.log.txt grows; driving diagnostics kept out of the game log','Cruise guard release on eased load below an ACC-limited target',
-        'Key-binding file reads off the frame thread: blocked read does not stall refresh, request coalescing, stop timeout, synchronous fallback',
+        'Key-binding file reads off the frame thread: blocked read does not stall refresh, request coalescing, stop timeout',
         'Native load reversal only after an observed upshift; post-braking and cruise-resume downshifts teach no ceiling',
         'Main pause/brake/focus cancellation; keyboard kickdown independent of SDK confirmation',
         'Native candidate and actual gear diagnostics','Multi-frame physical release between taps','Economy cruise 3 km/h entry / target exit hysteresis, unchanged Normal hooks and guard','ACC traffic recovery and keyboard kickdown priority on cruise','High Power precedence across all selected modes, cruise options and logging; selection changes while held',
@@ -122,8 +122,8 @@ $info=[ordered]@{
         'Optional native HUD signature resolution, Win64 keyed wrapper execution, single notification timer and expiry',
         'Optional engine/brake/retarder/clutch telemetry, immediate state edges and explicit unavailable values',
         'QPC nanosecond profiling, latency buckets, concurrent counters, native sampling and disabled collection',
-        'Missing/ambiguous and relocated signature resolution','Native condition and chooser execution','Isolated patch restoration','Telemetry/log lifecycle','Bounded log rotation and retention')
-    driving_validation='0.2.2 base behavior road-tested; keyboard accelerator input, cruise guard, native HUD appearance/timing and optional engine diagnostics require driving validation'
+        'Missing/ambiguous and relocated signature resolution','Native condition and chooser execution','Isolated patch restoration','Telemetry/log lifecycle','Bounded background log writer and status publication','Runtime toggle and live INI reload','Mode notices outside Ford scope','Bounded log rotation and retention')
+    driving_validation='Partial driving verification on F-150 and HUD requests on a mod vehicle; comparative grade tests and visual coverage across vehicles remain open'
 }
 $manifest=Join-Path $package 'BUILD-INFO.json'
 $info | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $manifest -Encoding utf8NoBOM

@@ -2,7 +2,7 @@
 
 [Русская версия](CHANGELOG_RU.md) · [Implementation plan](IMPLEMENTATION_PLAN.md) · [SCS SDK references](SDK_REFERENCES.md)
 
-## Unreleased
+## 0.3.3 experimental — 2026-11-29
 
 - Show selected transmission-mode notices on any vehicle with the mode indicator enabled.
 
