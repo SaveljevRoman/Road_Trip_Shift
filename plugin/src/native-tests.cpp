@@ -17,6 +17,82 @@ static scs_result_t SCSAPIFUNC fake_channel(const char *name,scs_u32_t,scs_value
 static float fake_reader(void *p) {return *(float*)p;}
 static int fake_chooser(void *p) {return *(int*)p;}
 
+static void test_cruise_guard_choice_feedback() {
+    auto previous_chooser=original_chooser;
+    const bool was_patched=patched,was_known=known_ford,was_paused=paused;
+    const bool was_enabled=enabled,was_logging=logging_enabled,was_guard_enabled=cruise_guard_enabled;
+    original_chooser=fake_chooser;patched=known_ford=enabled=true;paused=false;
+    logging_enabled=false;cruise_guard_enabled=true;kick=0;
+    pedal=brake=effective_brake=0;cruise=31;
+    auto report_gear=[](int engaged) {
+        scs_value_t value{};value.type=SCS_VALUE_TYPE_s32;value.value_s32.value=engaged;
+        channel("truck.engine.gear",SCS_U32_NIL,&value,(void*)(intptr_t)6);
+    };
+    auto sample=[&](int engaged,float velocity,float demand) {
+        report_gear(engaged);
+        speed=velocity;effective=demand;
+        frame_end(0,nullptr,nullptr);
+    };
+    auto fail_stock_upshift=[&](int from,int proposed,int down,int ceiling) {
+        reset_cruise_guard("test");
+        sample(from,31,0.3f);
+        assert(choose_direct_gear(&proposed)==proposed);
+        sample(proposed,31,0.3f);
+        sample(proposed,30.5f,0.9f);
+        assert(choose_direct_gear(&down)==down);
+        sample(down,30,0.3f);
+        assert(cruise_cap==ceiling);
+    };
+
+    // F-150: a valid limit of 9 previously ratcheted down to 8, 7 and 6.
+    fail_stock_upshift(6,10,7,9);
+    int stock=10;
+    for(int down:{7,5,5}) {
+        const int chosen=choose_direct_gear(&stock);
+        sample(chosen,31,0.3f);
+        sample(chosen,30.5f,0.9f);
+        assert(choose_direct_gear(&down)==down);
+        sample(down,30,0.3f);
+    }
+    assert(cruise_cap==9);
+
+    // The chooser can see the SDK gear channel before frame_end processes it.
+    fail_stock_upshift(6,10,6,9);
+    report_gear(7);
+    assert(choose_direct_gear(&stock)==9);
+    frame_end(0,nullptr,nullptr);
+    sample(9,31,0.3f);
+    sample(9,30.5f,0.9f);
+    sample(7,30,0.3f);
+    assert(cruise_cap==9);
+
+    // Bronco: the pending limited choice must survive neutral and an
+    // unmodified chooser call that also matches the engaged gear.
+    fail_stock_upshift(4,9,4,8);
+    stock=9;assert(choose_direct_gear(&stock)==8);
+    stock=8;assert(choose_direct_gear(&stock)==8);
+    sample(0,31,0.3f);
+    sample(8,31,0.3f);
+    sample(8,30.5f,0.9f);
+    sample(4,30,0.3f);
+    assert(cruise_cap==8);
+
+    // The adjacent caller would engage 8 from 7 with either return (9 or 10).
+    fail_stock_upshift(7,10,7,9);
+    stock=10;assert(choose_step_gear(&stock)==9);
+    sample(8,31,0.3f);
+    sample(8,30.5f,0.9f);
+    sample(7,30,0.3f);
+    assert(cruise_cap==7);
+
+    reset_cruise_guard("test_complete");
+    original_chooser=previous_chooser;patched=was_patched;known_ford=was_known;paused=was_paused;
+    enabled=was_enabled;logging_enabled=was_logging;cruise_guard_enabled=was_guard_enabled;
+    cruise=speed=effective=0;
+    gear=0;guard_current_gear=0;refresh_scope_and_focus();
+    std::puts("PASS: F-150 and Bronco limited upshifts cannot teach a lower ceiling; stock adjacent shifts can, even without logging.");
+}
+
 static void test_thunk_lifetime() {
     roadtrip::ThunkMemory memory;
     for(unsigned i=0;i<64;++i) {
@@ -191,6 +267,21 @@ static void test_native_hud() {
             paused=false;logging_enabled=false;update_mode_notice(5000);assert(hud_test_calls==1003 && mode_notice.expires==7500);
             hud_enabled=false;update_mode_notice(5100);assert(!mode_notice.visible && !hud_submitted);
             mode_notice.observe(3);update_mode_notice(5200);assert(hud_test_calls==1003 && !mode_notice.pending);
+            enabled=false;logging_enabled=false;
+            queue_control_notice(roadtrip::ControlNotice::Off);
+            update_mode_notice(5300);
+            assert(hud_test_calls==1004 && mode_notice.visible);
+            pending_reload_notice=roadtrip::ControlNotice::Reloaded;
+            update_mode_notice(5301);
+            assert(hud_test_calls==1004 && pending_reload_notice==roadtrip::ControlNotice::Reloaded);
+            update_mode_notice(8000);
+            update_mode_notice(8001);
+            assert(hud_test_calls==1005 && pending_reload_notice==roadtrip::ControlNotice::None);
+            enabled=true;
+            known_ford=false;hud_enabled=true;scope=0;
+            update_mode_notice(11000);
+            mode_notice.observe(10);update_mode_notice(11001);
+            assert(hud_test_calls==1006 && mode_notice.visible && !scope);
             logging_enabled=true;hud_enabled=true;known_ford=false;foreground=false;paused=true;
             native_hud={};mode_notice.reset();
             a=0;std::memcpy(memory+global,&a,8);assert(!hud.manager());
@@ -201,7 +292,7 @@ static void test_native_hud() {
     n.observe(3);n.observe(roadtrip::high_power);assert(n.pending && n.start(100,2500) && n.expires==2600);
     n.observe(0);assert(n.start(200,2500) && n.expires==2700);n.cancel();assert(!n.pending && !n.visible);
     char text[256];roadtrip::notice_text(42,false,text,sizeof text);assert(std::strstr(text,"Custom") && !std::strstr(text,"Off"));
-    std::puts("PASS: optional HUD signatures relocate/refuse missing, ambiguous and inconsistent sites; executed native Win64 wrapper for 1000 keyed notices and key-only expiry; latest mode/timer and unknown label.");
+    std::puts("PASS: native HUD signatures, keyed ABI and expiry; mode notices also work outside Ford scope.");
 }
 // A controllable slow disk: the loader blocks until the test opens the gate.
 static HANDLE binding_gate=nullptr;
@@ -243,6 +334,7 @@ int wmain(int argc,wchar_t **argv) {
     assert(scs_telemetry_init(SCS_TELEMETRY_VERSION_CURRENT,&init)==SCS_RESULT_ok);
     assert(engine_registered==254 && !engine_valid && engine_value(0)==-1);reject_optional_engine=false;
     assert(binding_worker.running() && std::strstr(logged_events,"KEYBOARD_BINDING_WORKER START started=1 mode=background"));
+    assert(settings_worker.running());
     logged_events[0]=0;scs_value_t engine_test{};engine_test.type=SCS_VALUE_TYPE_bool;engine_test.value_bool.value=1;
     channel("truck.engine.enabled",SCS_U32_NIL,&engine_test,(void*)8);assert(engine_value(0)==1);
     engine_test.value_bool.value=0;channel("truck.engine.enabled",SCS_U32_NIL,&engine_test,(void*)8);
@@ -255,6 +347,17 @@ int wmain(int argc,wchar_t **argv) {
     std::puts("PASS: optional engine-channel refusal leaves plugin alive; short engine/motor-brake edges logged immediately; retarder/clutch and unavailable/invalid signals remain distinct from zero.");
     assert(!patched && applied==0); // this host has no gearbox instruction patterns
     std::puts("PASS: host without gearbox instruction patterns leaves hooks disabled.");
+    {
+        roadtrip::Hotkey chord;
+        assert(!chord.pressed(true,true,true));
+        assert(!chord.pressed(true,true,false));
+        assert(chord.pressed(true,true,true));
+        assert(!chord.pressed(true,true,true));
+        assert(!chord.pressed(false,true,false));
+        assert(!chord.pressed(true,true,true));
+        assert(!chord.pressed(true,true,false));
+        assert(chord.pressed(true,true,true));
+    }
     patch_count=20;applied=0;assert(!install_hooks() && patch_count==0); // SDK reinit after a clean shutdown
     patch_count=5;applied=1;assert(!install_hooks() && patch_count==5 && applied==1); // never stack on live patches
     patch_count=0;applied=0;
@@ -283,6 +386,25 @@ int wmain(int argc,wchar_t **argv) {
         FILE *f=_wfopen((fixture.game_home+relative).c_str(),L"wb");assert(f);std::fputs(text,f);std::fclose(f);
     };
     auto scans=[](const roadtrip::BindingLoad &load){return load.binding.scans;};
+    write_input_file(L"\\live.ini","[input]\ndouble_tap_ms=490\nanalog_kickdown=0\n"
+        "[cruise]\nanti_hunt=0\nnormal_acceleration=0\n[hud]\nlanguage=ru\n"
+        "[hotkeys]\ntoggle_fkey=5\nreload_fkey=5\n");
+    wchar_t ini_fixture[MAX_PATH];
+    auto relative_ini=fixture.game_home+L"\\live.ini";
+    assert(GetFullPathNameW(relative_ini.c_str(),MAX_PATH,ini_fixture,nullptr));
+    settings_worker.stop(0);
+    assert(settings_worker.start(ini_fixture,roadtrip::read_live_settings));
+    const bool saved_focus=foreground;
+    foreground=false;settings_worker.request();
+    assert(wait_for([&] {
+        update_live_controls();
+        return pending_reload_notice==roadtrip::ControlNotice::Reloaded;
+    }));
+    assert(double_ms==490 && !analog_enabled && !cruise_guard_enabled && !cruise_normal_enabled);
+    assert(toggle_key==5 && reload_key==11 && hud_russian);
+    settings_worker.stop(0);
+    apply_live_settings({});
+    pending_reload_notice=roadtrip::ControlNotice::None;foreground=saved_focus;
     write_input_file(L"\\game.log.txt","/home/profiles/AB12/controls.sii\n");
     write_input_file(L"\\profiles\\AB12\\controls.sii","mix dforward `keyboard.uarrow?0`\n");
     auto loaded=load_keyboard_binding(fixture);
@@ -337,11 +459,11 @@ int wmain(int argc,wchar_t **argv) {
     assert(!binding_worker.stop(20) && !binding_worker.running());
     assert(roadtrip::BindingWorker::live_threads>=1);
     SetEvent(binding_gate);assert(wait_for([]{return roadtrip::BindingWorker::live_threads.load()==0;}));
-    // Without a worker the previous synchronous path still works.
+    // A missing worker cannot read from the frame callback.
     binding_source=fixture;keyboard_binding={};reload_bindings=true;
-    assert(refresh_keyboard_binding(5000) && keyboard_binding.valid);
+    assert(!refresh_keyboard_binding(5000) && !keyboard_binding.valid);
     binding_source=saved_source;CloseHandle(binding_gate);binding_gate=nullptr;reload_bindings=true;
-    std::puts("PASS: binding reads run off the frame thread: a blocked read does not stall refresh, requests coalesce, stop() times out safely, fallback stays synchronous.");
+    std::puts("PASS: binding reads run off the frame thread, coalesce requests and stop safely; worker failure leaves keyboard detection unavailable.");
     // Only lifecycle messages reach game.log.txt; driving diagnostics stay in the plugin log.
     sdk_log_all=false;logged_events[0]=0;
     trace("GEAR_CHOICE source=game_logic test=1");log("VEHICLE config=test");
@@ -477,6 +599,14 @@ int wmain(int argc,wchar_t **argv) {
 
     original_chooser=fake_chooser;int stock_choice=10;scope=1;kick=0;cruise_cap=9;
     assert(choose_gear(&stock_choice)==9);assert(cruise_clamps==1);
+    patched=known_ford=true;paused=false;cruise_cap=9;kick=1;cruise_normal=1;
+    set_runtime_enabled(false);
+    assert(!enabled && !scope && !kick && !cruise_normal && !cruise_cap);
+    assert(choose_direct_gear(&stock_choice)==10 && read_mode(&setting)==setting);
+    assert(pending_control_notice==roadtrip::ControlNotice::Off);
+    set_runtime_enabled(true);
+    assert(enabled && scope && pending_control_notice==roadtrip::ControlNotice::On);
+    pending_control_notice=roadtrip::ControlNotice::None;cruise_cap=9;
     stock_choice=7;assert(choose_gear(&stock_choice)==7);
     stock_choice=0;assert(choose_gear(&stock_choice)==0);
     stock_choice=-1;assert(choose_gear(&stock_choice)==-1);
@@ -493,6 +623,7 @@ int wmain(int argc,wchar_t **argv) {
     assert(strstr(logged_events,"GEAR_CHANGED source=game_telemetry"));
     logging_enabled=false;logged_events[0]=0;log_gear_decisions(24000);assert(!logged_events[0]);logging_enabled=true;
     std::puts("PASS: unchanged native chooser results, separate adjacent/direct path diagnostics and observed gear changes.");
+    std::puts("PASS: focused hotkey edge, background INI application and runtime bypass/reset with HUD state.");
     logged_events[0]=0;sample_memory(30000,true);
     assert(memory_sample.valid && memory_sample.private_bytes>0 && memory_sample.handles_valid);
     assert(strstr(logged_events,"MEMORY source=process valid=1"));
@@ -537,6 +668,7 @@ int wmain(int argc,wchar_t **argv) {
     std::puts("PASS: double keyboard gas has immediate High Power priority across Off/Economy/Normal/High Power/custom, cruise options, logging and setting changes while held; native gear candidates pass unchanged.");
     reset_cruise_guard("test_complete");original_chooser=nullptr;
     std::puts("PASS: native chooser ceiling preserves stock downshifts, neutral, reverse and kickdown, without changing mode.");
+    test_cruise_guard_choice_feedback();
 
     thunks=(unsigned char*)VirtualAlloc(nullptr,4096,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);assert(thunks);thunk_used=0;thunk_memory.capacity=4096;
     unsigned char actor[0x210]={};
@@ -568,7 +700,7 @@ int wmain(int argc,wchar_t **argv) {
     logged_events[0]=0;sample_performance(GetTickCount64(),true);
     assert(std::strstr(logged_events,"PERF source=qpc") && std::strstr(logged_events,"unit=ns") && std::strstr(logged_events,"max_ns="));
     // Disabling diagnostics must leave gearbox behavior alive and stop file/SDK output.
-    disk_log.close();logging_enabled=false;logged_events[0]=0;
+    assert(disk_log.stop(5000));logging_enabled=false;logged_events[0]=0;
     FILE *status=_wfopen(status_path,L"wb");assert(status);std::fputs("sentinel",status);std::fclose(status);
     setting=10;adaptive_var=&setting;scope=1;kick=0;
     set_kickdown(true,"keyboard_accelerator_double");assert(read_mode(&setting)==roadtrip::high_power);

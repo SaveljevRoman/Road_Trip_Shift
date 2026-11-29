@@ -3,6 +3,21 @@
 #include <cstdio>
 
 namespace roadtrip {
+enum class ControlNotice { None, On, Off, Reloaded, ReloadFailed, Unavailable };
+
+inline void control_notice_text(ControlNotice notice,bool russian,char *out,size_t size) {
+    const char *en="",*ru="",*color="60AAFFFF";
+    switch(notice) {
+    case ControlNotice::On: en="On";ru="Вкл.";color="60D080FF";break;
+    case ControlNotice::Off: en="Off";ru="Выкл.";color="C0C0C0FF";break;
+    case ControlNotice::Reloaded: en="Settings reloaded";ru="Настройки обновлены";break;
+    case ControlNotice::ReloadFailed: en="Could not reload settings";ru="Ошибка чтения настроек";color="FF6666FF";break;
+    case ControlNotice::Unavailable: en="Unavailable";ru="Недоступен";color="FF6666FF";break;
+    case ControlNotice::None: break;
+    }
+    std::snprintf(out,size,"<color value=%s>Road Trip Shift: %s</color>",color,russian?ru:en);
+}
+
 struct ModeNotice {
     float selected=0;
     bool seen=false,pending=false,visible=false;

@@ -14,6 +14,10 @@ Road Trip Shift makes the selected transmission mode available to the gearbox du
 
 A second problem can appear under load: the gearbox upshifts, cannot sustain speed, downshifts to recover, then repeats the same failed upshift. The experimental cruise guard observes that failure and temporarily delays another attempt. It does not insist on top gear or a fixed RPM; ordinary downshifts remain available for hills and other loads.
 
+The development build excludes upshifts caused by the guard's own limit from learning. This fixes the progressively lower limit reproduced on F-150 and Bronco in offline tests. Driving validation is pending.
+
+In the 0.3.3 development build, **Ctrl+F10** toggles gearbox intervention and **Ctrl+F11** rereads the live INI settings. ATS displays a Road Trip Shift notification for each action when its native HUD is available. [Shortcut settings](docs/INSTALL.md#settings)
+
 ## Download and install
 
 - **[Installation ZIP](release/road_trip_shift_0.3.2_win64.zip)** — DLL, optional settings, installer, EN/RU instructions and third-party notices.

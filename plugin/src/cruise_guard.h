@@ -24,6 +24,7 @@ struct CruiseGuardEvidence {
 // Speeds are m/s; all speed thresholds are relative errors, never set speeds.
 struct CruiseGuard {
     static constexpr float noise=0.05f; // pedal/brake/throttle changes below this are not driver or load input
+    static constexpr uint64_t sample_gap_ms=1000;
     int cap=0,trial_gear=0,last_gear=0;
     uint64_t last_time=0,trial_time=0,heavy_time=0,cap_time=0,relaxed_time=0;
     float trial_speed=0,last_target=0,trial_throttle=0,peak_throttle=0,relaxed_speed=0;
@@ -31,13 +32,26 @@ struct CruiseGuard {
     bool initialized=false,heavy_seen=false,relaxing=false,trial_observed=false;
     const char *reason="inactive";
     CruiseGuardEvidence evidence;
+    int limited_from=0,limited_gear=0;
+    uint64_t limited_time=0;
 
     void reset(const char *why="reset") {
         cap=trial_gear=last_gear=0;
+        limited_from=limited_gear=0;limited_time=0;
         last_time=trial_time=heavy_time=cap_time=relaxed_time=0;
         trial_speed=last_target=trial_throttle=peak_throttle=relaxed_speed=0;
         initialized=heavy_seen=relaxing=trial_observed=false;
         reason=why;evidence={};
+    }
+    void note_limited_upshift(uint64_t now,int current,int stock,int chosen) {
+        // The direct caller can engage the ceiling. A stock decision for the
+        // same gear does not resolve which caller caused an observed shift.
+        const int from=current==0?last_gear:current;
+        if(from>0 && stock>chosen && chosen>from) {
+            limited_from=from;
+            limited_gear=chosen;
+            limited_time=now;
+        }
     }
     void update(uint64_t now,const CruiseSample &s) {
         if(!s.eligible){reset("inactive");return;}
@@ -46,7 +60,7 @@ struct CruiseGuard {
         if(s.brake>noise){reset("braking");return;}
         if(!std::isfinite(s.speed)||!std::isfinite(s.target)||!std::isfinite(s.throttle)||
            s.target<=0||s.speed<0||s.gear<0){reset("cruise_off_or_invalid");return;}
-        if(initialized && (now<last_time||now-last_time>1000))reset("sample_gap");
+        if(initialized && (now<last_time||now-last_time>sample_gap_ms))reset("sample_gap");
         if(initialized && std::fabs(s.target-last_target)>0.5f)reset("target_change");
         if(!initialized) {
             initialized=true;last_target=s.target;last_gear=s.gear;
@@ -60,7 +74,13 @@ struct CruiseGuard {
         if(s.throttle>=0.75f){heavy_time=now;heavy_seen=true;}
         if(trial_gear)peak_throttle=std::max(peak_throttle,s.throttle);
         if(s.gear>0) {
-            if(last_gear>0 && s.gear>last_gear) {
+            const bool upshift=last_gear>0 && s.gear>last_gear;
+            if(upshift && last_gear==limited_from && s.gear==limited_gear &&
+               now>=limited_time && now-limited_time<=sample_gap_ms) {
+                // Time spent in the limited gear cannot prove that either it
+                // or an earlier gear in the chain failed under its own load.
+                trial_gear=0;trial_observed=false;
+            } else if(upshift) {
                 // Preserve evidence over a chain of upshifts: overwriting the
                 // entry speed at each step hid the loss that led to a reversal.
                 // The chain starts at its first observed upshift, not at the
@@ -85,6 +105,8 @@ struct CruiseGuard {
                 }
                 trial_gear=0;trial_observed=false;
             }
+            // The gear channel can publish the origin before this update sees it.
+            if(s.gear!=last_gear && s.gear!=limited_from)limited_from=limited_gear=0;
             last_gear=s.gear;
         }
         if(trial_gear && now-trial_time>12000){trial_gear=0;trial_observed=false;}

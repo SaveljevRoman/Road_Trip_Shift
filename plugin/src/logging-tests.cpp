@@ -1,4 +1,4 @@
-#include "rolling_log.h"
+#include "async_log.h"
 #include <cassert>
 #include <fstream>
 
@@ -66,5 +66,30 @@ int wmain() {
     assert(!log.sample("ignored\n"));assert(used(lockedFolder)==20000);CloseHandle(lock);
     assert(log.begin(lockedFolder,L"20261104_120000_123",header,quota,4096));log.close();assert(used(lockedFolder)<=quota);
     std::puts("PASS: bounded event/CSV rotation, legacy cleanup, fresh headers, newest samples, collision avoidance, unrelated-file preservation and locked-file failure.");
+    const auto async_folder=folder+L"\\async";
+    const auto status_path=async_folder+L"\\status.json";
+    const std::wstring session=L"20261129_120000_123";
+    roadtrip::AsyncLog writer;
+    assert(writer.start({async_folder,session,status_path,header,quota}));
+    writer.event("begin\n");
+    writer.sample("0,1\n","{\"tick\":0}\n");
+    writer.sample("1,2\n","{\"tick\":1}\n");
+    writer.event("end\n");
+    assert(writer.stop(5000));
+    auto read=[&](const std::wstring &path) {
+        FILE *file=_wfopen(path.c_str(),L"rb");assert(file);
+        char buffer[128]={};
+        const auto length=std::fread(buffer,1,sizeof buffer,file);
+        std::fclose(file);
+        return std::string(buffer,length);
+    };
+    assert(read(async_folder+L"\\"+session+L"_part000001.log")=="begin\nend\n");
+    assert(read(async_folder+L"\\"+session+L"_part000001.csv")=="tick,value\n0,1\n1,2\n");
+    assert(read(status_path)=="{\"tick\":1}\n");
+    assert(GetFileAttributesW((status_path+L".tmp").c_str())==INVALID_FILE_ATTRIBUTES);
+    assert(writer.start({async_folder,session,status_path,header,quota}));
+    writer.sample("2,3\n","{\"tick\":2}\n");
+    assert(writer.stop(5000) && read(status_path)=="{\"tick\":2}\n");
+    std::puts("PASS: background writer drains ordered events/CSV on shutdown, publishes the latest complete status and restarts cleanly.");
     return 0;
 }

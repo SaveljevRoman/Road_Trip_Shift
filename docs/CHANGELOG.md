@@ -2,6 +2,14 @@
 
 [Русская версия](CHANGELOG_RU.md) · [Implementation plan](IMPLEMENTATION_PLAN.md) · [SCS SDK references](SDK_REFERENCES.md)
 
+## Unreleased
+
+- Show selected transmission-mode notices on any vehicle with the mode indicator enabled.
+
+- Add configurable Ctrl+F10 gearbox bypass and Ctrl+F11 live INI reload with localized native HUD feedback. File reads and writes during driving run in background workers. The log queue is bounded, and the HUD skips pointer lookups when idle. Native rendering and frame latency await an ATS drive.
+
+- `anti_hunt` no longer learns a lower ceiling from an upshift that its existing ceiling already limited. The F-150 9→8→7→6 and Bronco 8→7 regressions pass in the native harness. The build passes the Windows logic, logging and native suites and validation against the installed ATS image. Driving validation is pending. The separate abrupt shifts during temporary Normal recovery remain under investigation.
+
 ## 0.3.2 experimental — test build, 2026-11-05
 
 Base: `main` at `93e3c34`. Selected changes were transferred from PR #1 (`d3c4087` and its uncommitted HUD/diagnostic work) into `fix/selected-features-from-main` in the primary checkout. The DLL identifies as **0.3.2 experimental**: one test build combining the review fixes and the debug_01 fixes below. If driving validation passes, it goes to `main` through a pull request; it is not a public release yet. Package: `build.ps1 -GameExe ... -Publish` passed all tests, the 20-site check and public-file checks; DLL SHA-256 `12CDA5D940FBF79B44EEC96B87A3BC791CB73399EDE23BCB1DD1B3D9976A5707`, installed with `Install.ps1`. Hashes of 0.3.1 builds below are historical. Not driven yet.

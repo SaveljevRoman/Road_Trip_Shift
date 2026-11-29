@@ -234,6 +234,32 @@ int main(int argc,char **argv) {
     assert(guard.cap==8 && !std::strcmp(guard.reason,"native_load_reversal"));
     assert(guard.evidence.observed_upshift && guard.evidence.failed_gear==9 && guard.evidence.trial_age_ms==400);
     assert(guard.evidence.entry_throttle<0.19f && guard.evidence.peak_throttle>0.26f);
+
+    s.target=31;learn();step(1100,7,30,0.3f);
+    step(1300,0,31,0.3f);guard.note_limited_upshift(1350,0,10,9);
+    step(1500,9,31,0.3f);step(1700,9,30.5f,0.9f);step(1900,7,30,0.3f);
+    assert(guard.cap==9 && guard.cap_time==900);
+    for(uint64_t t=2100;t<=11900;t+=200)step(t,7,30,0.4f);
+    assert(guard.cap==0 && !std::strcmp(guard.reason,"load_relaxed"));
+
+    // An older direct decision cannot disqualify a later stock upshift.
+    learn();step(1100,7,30,0.3f);guard.note_limited_upshift(1150,7,10,9);
+    step(1500,7,30,0.3f);step(1900,7,31,0.3f);step(2300,9,31,0.3f);
+    step(2500,9,30.5f,0.9f);step(2700,7,30,0.3f);
+    assert(guard.cap==8);
+
+    // A different completed shift consumes the old decision.
+    learn();step(1100,7,30,0.3f);guard.note_limited_upshift(1150,7,10,9);
+    step(1300,8,31,0.3f);step(1500,9,31,0.3f);
+    step(1700,9,30.5f,0.9f);step(1900,7,30,0.3f);
+    assert(guard.cap==8);
+
+    // Braking resets the matching context even with a quick resumption in the same gear.
+    learn();step(1100,7,30,0.3f);guard.note_limited_upshift(1150,7,10,9);
+    s.brake=0.2f;step(1200,7,30,0);s.brake=0;step(1300,7,31,0.3f);
+    step(1500,9,31,0.3f);step(1700,9,30.5f,0.9f);step(1900,7,30,0.3f);
+    assert(guard.cap==8);
+    std::puts("PASS: limited upshift feedback spans neutral, expires and resets without extending the existing ceiling.");
     std::puts("PASS: cruise failed-upshift hold, release hysteresis, speed independence, braking/manual/kickdown bypass.");
     std::puts("PASS: native load reversal needs an observed upshift; post-braking/resume re-acceleration downshifts teach no ceiling.");
     std::puts("PASS: vehicle scope, single/double/held/released input, cancellation, timeout, mode restoration.");

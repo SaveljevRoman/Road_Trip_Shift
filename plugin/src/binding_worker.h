@@ -20,13 +20,14 @@ struct BindingLoad {KeyboardBinding binding;bool file_read=false;};
 // Each worker has its own heap state shared by refcount and holds a module
 // reference, so a thread still finishing a slow read after stop() timed out
 // cannot touch a newer worker or run after the DLL is unmapped.
-class BindingWorker {
+template<class Source,class Result>
+class ReadWorker {
 public:
-    using Loader=BindingLoad(*)(BindingSource&);
+    using Loader=Result(*)(Source&);
     inline static std::atomic<long> live_threads{0};
 
     bool running() const {return shared!=nullptr;}
-    bool start(BindingSource source,Loader loader) {
+    bool start(Source source,Loader loader) {
         if(shared || !loader)return false;
         auto s=new Shared;s->loader=loader;s->source=std::move(source);
         s->wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
@@ -46,7 +47,7 @@ public:
         SetEvent(shared->wake);
     }
     // Only the newest finished result is kept.
-    bool take(BindingLoad &out) {
+    bool take(Result &out) {
         if(!shared)return false;
         AcquireSRWLockExclusive(&shared->lock);
         bool ready=shared->ready;
@@ -73,8 +74,8 @@ private:
         HMODULE module=nullptr;
         bool stop=false,pending=false,ready=false;
         Loader loader=nullptr;
-        BindingSource source;
-        BindingLoad result;
+        Source source;
+        Result result;
     };
     Shared *shared=nullptr;
     HANDLE thread=nullptr;
@@ -91,7 +92,7 @@ private:
             ReleaseSRWLockExclusive(&s->lock);
             if(stop)break;
             if(!pending)continue;
-            BindingLoad next=s->loader(s->source);
+            Result next=s->loader(s->source);
             AcquireSRWLockExclusive(&s->lock);
             s->result=std::move(next);s->ready=true;
             ReleaseSRWLockExclusive(&s->lock);
@@ -102,4 +103,5 @@ private:
         return 0;
     }
 };
+using BindingWorker=ReadWorker<BindingSource,BindingLoad>;
 }

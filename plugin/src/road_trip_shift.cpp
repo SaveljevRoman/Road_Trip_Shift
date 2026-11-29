@@ -15,6 +15,7 @@
 #include <cstdarg>
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include "scssdk_telemetry.h"
 #include "common/scssdk_telemetry_common_configs.h"
 #include "common/scssdk_telemetry_truck_common_channels.h"
@@ -23,14 +24,15 @@
 #include "binding_worker.h"
 #include "cruise_guard.h"
 #include "cruise_acceleration.h"
-#include "rolling_log.h"
+#include "async_log.h"
 #include "native_scan.h"
 #include "hook_memory.h"
 #include "mode_notice.h"
+#include "live_settings.h"
 #include "native_hud.h"
 #include "performance.h"
 
-static const char *VERSION="0.3.2 experimental";
+static const char *VERSION="0.3.3 experimental";
 static roadtrip::Performance performance;
 static unsigned timing_sample_ms=10000;
 static std::atomic<unsigned> timing_hook_every{64};
@@ -38,7 +40,7 @@ static ULONGLONG last_timing_sample=0;
 static HMODULE module_handle;
 static uintptr_t base;
 static scs_log_t game_log;
-static roadtrip::RollingLog disk_log;
+static roadtrip::AsyncLog disk_log;
 static bool logging_enabled=true;
 static unsigned log_quota_mb=50;
 static wchar_t dir[MAX_PATH],status_path[MAX_PATH];
@@ -60,6 +62,7 @@ static std::atomic<int> cruise_cap{0};
 static std::atomic<int> guard_current_gear{0};
 static std::atomic<unsigned long long> cruise_clamps{0};
 static roadtrip::CruiseGuard cruise_guard;
+static std::mutex cruise_guard_mutex; // chooser feedback and SDK learning share one shift context
 static bool cruise_guard_enabled=true;
 static_assert(sizeof(scope)==1,"Native condition stub requires a one-byte atomic flag");
 // Keep main's tap detector, analog thresholds and cancellation policy.
@@ -111,6 +114,12 @@ static roadtrip::ModeNotice mode_notice;
 static bool hud_enabled=true,hud_russian=false;
 static unsigned hud_duration_ms=2500;
 static uintptr_t hud_submitted=0;
+static roadtrip::ControlNotice pending_control_notice=roadtrip::ControlNotice::None;
+static roadtrip::ControlNotice pending_reload_notice=roadtrip::ControlNotice::None;
+static bool control_notice_visible=false;
+static roadtrip::ReadWorker<std::wstring,roadtrip::LiveSettings> settings_worker;
+static roadtrip::Hotkey toggle_hotkey,reload_hotkey;
+static unsigned toggle_key=10,reload_key=11;
 static const char *kick_origin="none";
 
 // Frequent diagnostics stay in the plugin's bounded log: echoing them grew
@@ -197,7 +206,7 @@ static void init_input_paths(const wchar_t *ini) {
     }
     keyboard_binding={};reload_bindings=true;binding_reported=false;last_binding_check=0;
 }
-// Worker thread (or the synchronous fallback): file I/O and parsing only.
+// Worker thread: file I/O and parsing only.
 // No logging and no plugin state: the game thread applies and reports results.
 static roadtrip::BindingLoad load_keyboard_binding(roadtrip::BindingSource &source) {
     roadtrip::PerfScope timing(performance,roadtrip::PerfKind::Bindings);
@@ -222,7 +231,7 @@ static bool apply_keyboard_binding(const roadtrip::BindingLoad &load) {
     if(changed || !binding_reported) {
         std::string scans;
         for(unsigned scan:next.scans){char code[12];snprintf(code,sizeof code,"%s%04X",scans.empty()?"":",",scan);scans+=code;}
-        log("KEYBOARD_BINDING source=controls_sii ready=%d keys=%u scans=%s file_read=%d",
+        trace("KEYBOARD_BINDING source=controls_sii ready=%d keys=%u scans=%s file_read=%d",
             next.valid,(unsigned)next.scans.size(),scans.empty()?"none":scans.c_str(),load.file_read);binding_reported=true;
     }
     return changed;
@@ -230,15 +239,13 @@ static bool apply_keyboard_binding(const roadtrip::BindingLoad &load) {
 // Game thread: posts a read when one is due and applies finished reads; it
 // never waits for the disk. The 1 s cadence and reload triggers are unchanged.
 static bool refresh_keyboard_binding(ULONGLONG now) {
-    bool changed=false;
+    if(!binding_worker.running())return false;
     if(reload_bindings || now-last_binding_check>=1000) {
         reload_bindings=false;last_binding_check=now;
-        if(binding_worker.running())binding_worker.request();
-        else changed=apply_keyboard_binding(load_keyboard_binding(binding_source));
+        binding_worker.request();
     }
     roadtrip::BindingLoad load;
-    if(binding_worker.take(load))changed=apply_keyboard_binding(load) || changed;
-    return changed;
+    return binding_worker.take(load) && apply_keyboard_binding(load);
 }
 static void stop_binding_worker() {
     if(!binding_worker.running())return;
@@ -248,7 +255,7 @@ static void stop_binding_worker() {
 static void start_binding_worker() {
     stop_binding_worker();
     bool started=binding_worker.start(binding_source,load_keyboard_binding);
-    log("KEYBOARD_BINDING_WORKER START started=%d mode=%s",started,started?"background":"synchronous_fallback");
+    log("KEYBOARD_BINDING_WORKER START started=%d mode=%s",started,started?"background":"keyboard_unavailable");
 }
 static bool keyboard_accelerator_held() {
     if(!foreground || !keyboard_binding.valid)return false;
@@ -262,7 +269,11 @@ static bool keyboard_accelerator_held() {
     return false;
 }
 static void reset_cruise_guard(const char *reason) {
-    int before=cruise_cap.exchange(0);cruise_guard.reset(reason);
+    int before;
+    {
+        std::lock_guard lock(cruise_guard_mutex);
+        before=cruise_cap.exchange(0);cruise_guard.reset(reason);
+    }
     if(before)trace("CRUISE_GUARD CLEAR source=cruise_load old_cap=%d reason=%s",before,reason);
 }
 static void set_cruise_normal(bool next,const char *reason) {
@@ -288,9 +299,9 @@ static void update_cruise_acceleration() {
 static void refresh_config_mode() {
     if(!original_reader || !adaptive_var)return;
     float value=original_reader(adaptive_var);if(!std::isfinite(value))return;
-    if(!mode_seen)log("CONFIG_MODE_INITIAL source=game_setting value=%.5f name=%s",value,roadtrip::mode_name(value));
+    if(!mode_seen)trace("CONFIG_MODE_INITIAL source=game_setting value=%.5f name=%s",value,roadtrip::mode_name(value));
     else if(std::fabs(value-base_mode)>0.000001f) {
-        log("CONFIG_MODE_CHANGED source=game_setting old=%.5f new=%.5f name=%s kickdown_request=%u",base_mode,value,roadtrip::mode_name(value),(unsigned)kick.load());
+        trace("CONFIG_MODE_CHANGED source=game_setting old=%.5f new=%.5f name=%s kickdown_request=%u",base_mode,value,roadtrip::mode_name(value),(unsigned)kick.load());
         reset_cruise_guard("configured_mode_changed");
     }
     mode_notice.observe(value);
@@ -301,20 +312,39 @@ static void clear_mode_notice(const char *reason,bool cancel_pending=true) {
         if(native_hud.manager()==hud_submitted)native_hud.expire(hud_submitted);
         trace("MODE_NOTICE EXPIRE_REQUEST source=game_hud reason=%s",reason);
     }
-    hud_submitted=0;mode_notice.visible=false;
+    hud_submitted=0;mode_notice.visible=false;control_notice_visible=false;
     if(cancel_pending)mode_notice.cancel();
+}
+static void queue_control_notice(roadtrip::ControlNotice notice) {
+    pending_control_notice=notice;
 }
 static void update_mode_notice(ULONGLONG now) {
     roadtrip::PerfScope timing(performance,roadtrip::PerfKind::Hud);
-    if(!hud_enabled || !enabled || !known_ford || !native_hud.ready) {clear_mode_notice("inactive");return;}
+    const bool show_mode=hud_enabled && enabled;
+    if(!show_mode)mode_notice.pending=false;
+    const bool toggle_pending=pending_control_notice!=roadtrip::ControlNotice::None;
+    const bool has_control_notice=toggle_pending || pending_reload_notice!=roadtrip::ControlNotice::None;
+    if(!native_hud.ready ||
+       (!show_mode && !control_notice_visible && !has_control_notice)) {
+        clear_mode_notice("inactive");return;
+    }
     if(paused || !foreground) {clear_mode_notice("pause_or_focus",false);return;}
+    if(!hud_submitted && !mode_notice.pending && !has_control_notice)return;
     auto manager=native_hud.manager();
     if(hud_submitted && hud_submitted!=manager) {
         // The old world's HUD may already have been destroyed. Never reuse it.
-        hud_submitted=0;mode_notice.visible=false;
+        hud_submitted=0;mode_notice.visible=false;control_notice_visible=false;
     }
     if(!manager)return;
-    if(mode_notice.start(now,hud_duration_ms)) {
+    auto &notice=toggle_pending?pending_control_notice:pending_reload_notice;
+    if(notice!=roadtrip::ControlNotice::None && (toggle_pending || !control_notice_visible)) {
+        char text[256];roadtrip::control_notice_text(notice,hud_russian,text,sizeof text);
+        if(native_hud.show(manager,text)) {
+            hud_submitted=manager;mode_notice.visible=control_notice_visible=true;
+            mode_notice.expires=now+hud_duration_ms;
+        }
+        notice=roadtrip::ControlNotice::None;
+    } else if(!control_notice_visible && mode_notice.start(now,hud_duration_ms)) {
         char text[256];roadtrip::notice_text(mode_notice.selected,hud_russian,text,sizeof text);
         if(native_hud.show(manager,text)) {
             hud_submitted=manager;
@@ -323,7 +353,7 @@ static void update_mode_notice(ULONGLONG now) {
         } else mode_notice.visible=false;
     }
     unsigned fade=native_hud.sites.fade_ms;
-    if(mode_notice.visible && now>=mode_notice.expires-std::min(fade,hud_duration_ms))clear_mode_notice("timeout");
+    if(mode_notice.visible && now>=mode_notice.expires-std::min(fade,hud_duration_ms))clear_mode_notice("timeout",false);
 }
 static void set_kickdown(bool next,const char *reason) {
     if((kick!=0)==next)return;
@@ -341,6 +371,15 @@ static void set_kickdown(bool next,const char *reason) {
     }
     if(!next)kick_origin="none";
 }
+static void apply_live_settings(const roadtrip::LiveSettings &settings) {
+    analog_enabled=settings.analog;double_ms=settings.double_tap_ms;
+    cruise_normal_enabled=settings.normal;cruise_guard_enabled=settings.anti_hunt;
+    hud_enabled=settings.hud;hud_duration_ms=settings.hud_ms;hud_russian=settings.russian;
+    if(toggle_key!=settings.toggle_key)toggle_hotkey={};
+    if(reload_key!=settings.reload_key)reload_hotkey={};
+    toggle_key=settings.toggle_key;reload_key=settings.reload_key;
+}
+static std::wstring ini_path() {return std::wstring(dir)+L"\\road_trip_shift.ini";}
 static void init_paths() {
     GetModuleFileNameW(module_handle,dir,MAX_PATH);
     wchar_t *p=wcsrchr(dir,L'\\');if(p)*p=0;
@@ -348,15 +387,9 @@ static void init_paths() {
     swprintf(status_path,MAX_PATH,L"%ls\\status.json",dir);
     wchar_t path[MAX_PATH];swprintf(path,MAX_PATH,L"%ls\\road_trip_shift.ini",dir);
     init_input_paths(path);
-    analog_enabled=GetPrivateProfileIntW(L"input",L"analog_kickdown",1,path)!=0;
     enabled=GetPrivateProfileIntW(L"plugin",L"enabled",1,path)!=0;
-    cruise_normal_enabled=GetPrivateProfileIntW(L"cruise",L"normal_acceleration",1,path)!=0;
-    cruise_guard_enabled=GetPrivateProfileIntW(L"cruise",L"anti_hunt",1,path)!=0;
-    hud_enabled=GetPrivateProfileIntW(L"hud",L"enabled",1,path)!=0;
-    hud_duration_ms=std::clamp(GetPrivateProfileIntW(L"hud",L"duration_ms",2500,path),1000u,10000u);
-    wchar_t hud_language[16]={};GetPrivateProfileStringW(L"hud",L"language",L"auto",hud_language,16,path);
-    hud_russian=!_wcsicmp(hud_language,L"ru") || (!_wcsicmp(hud_language,L"auto") && PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_RUSSIAN);
-    double_ms=std::clamp(GetPrivateProfileIntW(L"input",L"double_tap_ms",300,path),100u,700u);
+    auto settings_path=ini_path();
+    apply_live_settings(roadtrip::read_live_settings(settings_path));
     memory_sample_ms=std::clamp(GetPrivateProfileIntW(L"logging",L"memory_sample_ms",10000,path),1000u,60000u);
     timing_sample_ms=std::clamp(GetPrivateProfileIntW(L"logging",L"timing_sample_ms",10000,path),1000u,60000u);
     timing_hook_every=std::clamp(GetPrivateProfileIntW(L"logging",L"timing_hook_every",64,path),1u,4096u);
@@ -364,7 +397,7 @@ static void init_paths() {
     logging_enabled=GetPrivateProfileIntW(L"logging",L"enabled",1,path)!=0;
     performance.initialize(logging_enabled && GetPrivateProfileIntW(L"logging",L"timing",1,path)!=0);
     log_quota_mb=std::clamp(GetPrivateProfileIntW(L"logging",L"max_total_mb",50,path),1u,1024u);
-    sample_count=0;disk_log.close();
+    sample_count=0;last_sample=0;
     if(logging_enabled) {
         wchar_t logs[MAX_PATH];swprintf(logs,MAX_PATH,L"%ls\\logs",dir);
         SYSTEMTIME t;GetLocalTime(&t);wchar_t prefix[64];
@@ -372,7 +405,8 @@ static void init_paths() {
         const char *header="tick_ms,vehicle,paused,foreground,scope,kickdown,mode_config,mode_effective,input_down,input_throttle,effective_throttle,cruise_kmh,speed_kmh,rpm,gear,reader_calls,shadow_reads,mode_source,mode_override_changed,cruise_guard_cap,cruise_guard_clamps,effective_brake,keyboard_held,input_sample_valid,input_brake,tap_armed,tap_blocked,analog_down,input_gate,memory_sample_tick,memory_valid,process_private_bytes,process_working_set_bytes,process_handles,plugin_thunk_committed_bytes,plugin_thunk_retained_bytes,cruise_acceleration_normal\n";
         std::string csv_header=header;csv_header.pop_back();
         csv_header+=",engine_enabled,motor_brake,parking_brake,electric_enabled,retarder_level,input_clutch,effective_clutch,engine_wear,engine_signals_valid,qpc_ns\n";
-        disk_log.begin(logs,prefix,csv_header.c_str(),(size_t)log_quota_mb*1024*1024);
+        if(!disk_log.start({logs,prefix,status_path,std::move(csv_header),(size_t)log_quota_mb*1024*1024}))
+            log("LOG_WRITER START failed");
     }
 }
 struct Patch {uint32_t rva;unsigned n;unsigned char old[8],replacement[8];bool live=false;};
@@ -428,7 +462,21 @@ static int choose_gear(void *self,unsigned path=0) {
     roadtrip::PerfScope timing(performance,roadtrip::PerfKind::ChoiceTotal,measured);
     int stock;
     {roadtrip::PerfScope native(performance,roadtrip::PerfKind::ChoiceStock,measured);stock=original_chooser(self);}
-    int chosen=roadtrip::guard_choice(stock,cruise_cap.load(),scope!=0,kick!=0,guard_current_gear.load());
+    int chosen;
+    {
+        int cap=cruise_cap.load();
+        std::unique_lock lock(cruise_guard_mutex,std::defer_lock);
+        // The adjacent caller will use the same current+1 for either candidate
+        // if both are above current. A return of current prevents the upshift.
+        if(path==1 && cap>0 && stock>cap) {
+            lock.lock();
+            cap=cruise_cap.load();
+        }
+        const int current=guard_current_gear.load();
+        chosen=roadtrip::guard_choice(stock,cap,scope!=0,kick!=0,current);
+        if(lock.owns_lock() && chosen!=stock)
+            cruise_guard.note_limited_upshift(GetTickCount64(),current,stock,chosen);
+    }
     if(chosen!=stock)++cruise_clamps;
     chooser_decision[path]=((uint64_t)(uint32_t)stock<<32)|(uint32_t)chosen;
     ++chooser_calls[path];
@@ -550,6 +598,44 @@ static void refresh_scope_and_focus() {
     scope=patched && enabled && known_ford && !paused;
     DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);bool next=pid==GetCurrentProcessId();if(next && !foreground)reload_bindings=true;foreground=next;
 }
+static void set_runtime_enabled(bool active) {
+    if(!patched) {
+        queue_control_notice(roadtrip::ControlNotice::Unavailable);
+        trace("PLUGIN_TOGGLE rejected=hooks_unavailable");
+        return;
+    }
+    scope=0;
+    set_kickdown(false,"plugin_toggle");
+    reset_cruise_guard("plugin_toggle");
+    cancel_input();
+    enabled=active;
+    scope=enabled && known_ford && !paused;
+    queue_control_notice(active?roadtrip::ControlNotice::On:roadtrip::ControlNotice::Off);
+    trace("PLUGIN_TOGGLE enabled=%d",active);
+}
+static void update_live_controls() {
+    roadtrip::LiveSettings next;
+    if(settings_worker.take(next)) {
+        if(next.readable) {
+            set_kickdown(false,"settings_reload");
+            reset_cruise_guard("settings_reload");
+            cancel_input();
+            apply_live_settings(next);
+            pending_reload_notice=roadtrip::ControlNotice::Reloaded;
+        } else pending_reload_notice=roadtrip::ControlNotice::ReloadFailed;
+        trace("SETTINGS_RELOAD applied=%d",next.readable);
+    }
+    const bool allowed=foreground && !paused;
+    const bool control=allowed && (GetAsyncKeyState(VK_CONTROL)&0x8000);
+    const auto key_down=[allowed](unsigned key) {
+        return allowed && key && (GetAsyncKeyState(VK_F1+key-1)&0x8000);
+    };
+    if(toggle_hotkey.pressed(allowed,control,key_down(toggle_key)))set_runtime_enabled(!enabled);
+    if(reload_hotkey.pressed(allowed,control,key_down(reload_key))) {
+        if(settings_worker.running())settings_worker.request();
+        else pending_reload_notice=roadtrip::ControlNotice::ReloadFailed;
+    }
+}
 static void SCSAPIFUNC frame_start(scs_event_t,const void *info,scs_context_t) {
     roadtrip::PerfScope timing(performance,roadtrip::PerfKind::FrameStart);
     auto t=(const scs_telemetry_frame_start_t*)info;
@@ -559,6 +645,7 @@ static void SCSAPIFUNC frame_start(scs_event_t,const void *info,scs_context_t) {
     // Channels follow FRAME_START. Consume only this frame's input at FRAME_END.
     pedal_sample=false;
     refresh_config_mode();refresh_scope_and_focus();
+    if(paused || !foreground){toggle_hotkey={};reload_hotkey={};}
     if(!scope || !foreground) {
         set_kickdown(false,!scope?"inactive":"focus_loss");cancel_input();
     }
@@ -609,9 +696,10 @@ static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
     sample_performance(now);
     sample_memory(now);
     refresh_scope_and_focus();
+    update_live_controls();
     if(scope && foreground && refresh_keyboard_binding(now))cancel_input();
     update_mode_notice(now);
-    process_input(now,keyboard_accelerator_held());
+    process_input(now,scope && keyboard_accelerator_held());
     update_cruise_acceleration();
     log_gear_decisions(now);
     roadtrip::CruiseSample load;
@@ -619,7 +707,11 @@ static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
     load.pedal=foreground && pedal_sample?pedal:0;load.brake=std::max(brake,effective_brake);load.speed=speed;
     load.target=cruise;load.throttle=effective;load.gear=gear;
     int old_cap=cruise_cap.load();
-    {roadtrip::PerfScope guard_timing(performance,roadtrip::PerfKind::Guard);cruise_guard.update(now,load);cruise_cap=cruise_guard.cap;}
+    {
+        roadtrip::PerfScope guard_timing(performance,roadtrip::PerfKind::Guard);
+        std::lock_guard lock(cruise_guard_mutex);
+        cruise_guard.update(GetTickCount64(),load);cruise_cap=cruise_guard.cap;
+    }
     if(old_cap!=cruise_guard.cap && !cruise_guard.cap)trace("CRUISE_GUARD CLEAR source=cruise_load old_cap=%d cap=0 reason=%s speed_kmh=%.2f target_kmh=%.2f throttle=%.3f",
         old_cap,cruise_guard.reason,speed*3.6f,cruise*3.6f,effective);
     if(old_cap!=cruise_guard.cap && cruise_guard.cap) {
@@ -641,8 +733,11 @@ static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
     size_t row_used=std::strlen(row);if(row_used && row[row_used-1]=='\n')row[--row_used]=0;
     std::snprintf(row+row_used,sizeof row-row_used,",%.0f,%.0f,%.0f,%.0f,%.0f,%.4f,%.4f,%.5f,%u,%llu\n",
         engine_value(0),engine_value(1),engine_value(2),engine_value(3),engine_value(4),engine_value(5),engine_value(6),engine_value(7),engine_valid,(unsigned long long)performance.elapsed_ns());
-    disk_log.sample(row);++sample_count;if(sample_count%5==0)disk_log.flush();
-    FILE *s=_wfopen(status_path,L"w");if(s){fprintf(s,"{\n\"version\":\"%s\",\"tick_ms\":%llu,\"hooks_ready\":%s,\"vehicle\":\"%s\",\"vehicle_supported\":%s,\"scope\":%s,\"paused\":%s,\"kickdown\":%s,\"mode_config\":%.5f,\"mode_config_known\":%s,\"mode_source\":\"%s\",\"mode_override_changed\":%s,\"mode_effective\":%.5f,\"speed_kmh\":%.2f,\"rpm\":%.1f,\"gear\":%d,\"keyboard_binding_ready\":%s,\n\"input_sample_valid\":%s,\n\"input_throttle\":%.4f,\"effective_throttle\":%.4f,\"cruise_kmh\":%.2f,\"reader_calls\":%llu,\"shadow_reads\":%llu,\"cruise_guard_cap\":%d,\"cruise_guard_clamps\":%llu,\"effective_brake\":%.4f,\n\"keyboard_held\":%s,\"input_brake\":%.4f,\"input_gate\":\"%s\",\"tap_armed\":%s,\"tap_blocked\":%s,\"analog_down\":%s,\n\"memory_sample_tick\":%llu,\"memory_valid\":%s,\"process_private_bytes\":%llu,\"process_working_set_bytes\":%llu,\"process_handles\":%lu,\"plugin_thunk_committed_bytes\":%llu,\"plugin_thunk_retained_bytes\":%llu,\"cruise_acceleration_normal\":%s\n}\n",VERSION,(unsigned long long)now,patched?"true":"false",vehicle,known_ford?"true":"false",scope?"true":"false",paused?"true":"false",kick?"true":"false",base_mode,mode_seen?"true":"false",source,overridden?"true":"false",current,speed*3.6f,rpm,gear,keyboard_binding.valid?"true":"false",pedal_sample?"true":"false",pedal,effective,cruise*3.6f,reader_calls.load(),shadow_reads.load(),cruise_cap.load(),cruise_clamps.load(),effective_brake,raw_keyboard_held?"true":"false",brake,input_gate,keyboard.armed?"true":"false",keyboard.blocked?"true":"false",analog_down?"true":"false",(unsigned long long)memory_sample.tick,memory_sample.valid?"true":"false",(unsigned long long)memory_sample.private_bytes,(unsigned long long)memory_sample.working_set_bytes,(unsigned long)memory_sample.handles,(unsigned long long)thunk_memory.committed_bytes(),(unsigned long long)thunk_memory.retained_bytes,cruise_normal?"true":"false");fclose(s);}
+    char status[4096];
+    const int status_size=snprintf(status,sizeof status,"{\n\"version\":\"%s\",\"tick_ms\":%llu,\"hooks_ready\":%s,\"plugin_enabled\":%s,\"vehicle\":\"%s\",\"vehicle_supported\":%s,\"scope\":%s,\"paused\":%s,\"kickdown\":%s,\"mode_config\":%.5f,\"mode_config_known\":%s,\"mode_source\":\"%s\",\"mode_override_changed\":%s,\"mode_effective\":%.5f,\"speed_kmh\":%.2f,\"rpm\":%.1f,\"gear\":%d,\"keyboard_binding_ready\":%s,\n\"input_sample_valid\":%s,\n\"input_throttle\":%.4f,\"effective_throttle\":%.4f,\"cruise_kmh\":%.2f,\"reader_calls\":%llu,\"shadow_reads\":%llu,\"cruise_guard_cap\":%d,\"cruise_guard_clamps\":%llu,\"effective_brake\":%.4f,\n\"keyboard_held\":%s,\"input_brake\":%.4f,\"input_gate\":\"%s\",\"tap_armed\":%s,\"tap_blocked\":%s,\"analog_down\":%s,\n\"memory_sample_tick\":%llu,\"memory_valid\":%s,\"process_private_bytes\":%llu,\"process_working_set_bytes\":%llu,\"process_handles\":%lu,\"plugin_thunk_committed_bytes\":%llu,\"plugin_thunk_retained_bytes\":%llu,\"cruise_acceleration_normal\":%s\n}\n",VERSION,(unsigned long long)now,patched?"true":"false",enabled?"true":"false",vehicle,known_ford?"true":"false",scope?"true":"false",paused?"true":"false",kick?"true":"false",base_mode,mode_seen?"true":"false",source,overridden?"true":"false",current,speed*3.6f,rpm,gear,keyboard_binding.valid?"true":"false",pedal_sample?"true":"false",pedal,effective,cruise*3.6f,reader_calls.load(),shadow_reads.load(),cruise_cap.load(),cruise_clamps.load(),effective_brake,raw_keyboard_held?"true":"false",brake,input_gate,keyboard.armed?"true":"false",keyboard.blocked?"true":"false",analog_down?"true":"false",(unsigned long long)memory_sample.tick,memory_sample.valid?"true":"false",(unsigned long long)memory_sample.private_bytes,(unsigned long long)memory_sample.working_set_bytes,(unsigned long)memory_sample.handles,(unsigned long long)thunk_memory.committed_bytes(),(unsigned long long)thunk_memory.retained_bytes,cruise_normal?"true":"false");
+    if(status_size>0 && (size_t)status_size<sizeof status)disk_log.sample(row,status);
+    else disk_log.sample(row);
+    ++sample_count;
 }
 extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t version,const scs_telemetry_init_params_t *params) {
     if(SCS_GET_MAJOR_VERSION(version)!=1 || !params)return SCS_RESULT_unsupported;
@@ -652,6 +747,9 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
     last_timing_sample=GetTickCount64();
     cancel_input();paused=true;scope=0;cruise_normal=0;cruise_acceleration.reset();
     native_hud={};mode_notice.reset();hud_submitted=0;
+    pending_control_notice=pending_reload_notice=roadtrip::ControlNotice::None;
+    control_notice_visible=false;
+    toggle_hotkey={};reload_hotkey={};
     engine_valid=engine_registered=0;std::fill(std::begin(engine_values),std::end(engine_values),0);
     log("INIT %s game=%s",VERSION,p->common.game_id);
     if(performance.enabled.load())log("PERF_CLOCK source=qpc unit=ns frequency_hz=%llu nominal_tick_ns=%.3f hook_every=%u report_ms=%u",
@@ -661,7 +759,11 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
     bool ok=event(SCS_TELEMETRY_EVENT_configuration,configuration) && event(SCS_TELEMETRY_EVENT_paused,activity) && event(SCS_TELEMETRY_EVENT_started,activity) && event(SCS_TELEMETRY_EVENT_frame_start,frame_start) && event(SCS_TELEMETRY_EVENT_frame_end,frame_end);
     const char *names[]={"truck.input.throttle","truck.effective.throttle","truck.engine.rpm","truck.speed","truck.cruise_control","truck.input.brake","truck.engine.gear","truck.effective.brake"};
     for(int i=0;i<8;i++){scs_result_t r=p->register_for_channel(names[i],SCS_U32_NIL,i==6?SCS_VALUE_TYPE_s32:SCS_VALUE_TYPE_float,i==0?(SCS_TELEMETRY_CHANNEL_FLAG_each_frame|SCS_TELEMETRY_CHANNEL_FLAG_no_value):SCS_TELEMETRY_CHANNEL_FLAG_none,channel,(void*)(intptr_t)i);log("CHANNEL %s result=%d",names[i],r);ok=ok && r==SCS_RESULT_ok;}
-    if(!ok){log("SDK REGISTRATION FAILED; no hooks applied");return SCS_RESULT_generic_error;}
+    if(!ok) {
+        log("SDK REGISTRATION FAILED; no hooks applied");
+        disk_log.stop(500);game_log=nullptr;
+        return SCS_RESULT_generic_error;
+    }
     // Optional diagnostics must never prevent the transmission from loading.
     for(unsigned i=0;i<8;++i) {
         const auto &s=engine_signals[i];auto r=p->register_for_channel(s.name,SCS_U32_NIL,s.type,
@@ -670,8 +772,9 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
         log("CHANNEL %s result=%d optional=1",s.name,r);
     }
     if(enabled)start_binding_worker();
+    if(!settings_worker.start(ini_path(),roadtrip::read_live_settings))log("SETTINGS_WORKER START failed");
     if(enabled)patched=install_hooks();else log("Disabled by INI; telemetry only");
-    if(enabled && hud_enabled) {
+    if(enabled || toggle_key || reload_key) {
         bool ready=native_hud.initialize((uintptr_t)GetModuleHandleW(nullptr));
         log("MODE_NOTICE %s source=game_hud reason=%s",ready?"READY":"DISABLED",ready?"native_signatures":"missing_or_ambiguous_signature");
     }
@@ -682,11 +785,14 @@ extern "C" __declspec(dllexport) SCSAPI_VOID scs_telemetry_shutdown() {
     set_kickdown(false,"shutdown");scope=0;cancel_input();bool restored=restore();log("SHUTDOWN restored=%d",restored);
     reset_cruise_guard("shutdown");
     stop_binding_worker();
+    settings_worker.stop(0);
     // Stubs stay allocated: another game thread may still be returning through one.
     thunk_memory.reset();patched=false;
     sample_memory(GetTickCount64(),true);
     sample_performance(GetTickCount64(),true);
-    disk_log.close();game_log=nullptr;
+    if(!disk_log.stop(500) && logging_enabled && game_log)
+        game_log(SCS_LOG_TYPE_message,"[road_trip_shift] LOG_WRITER still draining");
+    game_log=nullptr;
 }
 BOOL WINAPI DllMain(HINSTANCE inst,DWORD reason,LPVOID) {
     if(reason==DLL_PROCESS_ATTACH){module_handle=inst;DisableThreadLibraryCalls(inst);}return TRUE;

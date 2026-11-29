@@ -40,6 +40,10 @@ The installer refuses a running game, verifies the DLL hash, backs up any previo
 
 ## Settings
 
+With ATS focused and unpaused, **Ctrl+F10** switches between Road Trip Shift and the stock gearbox. **Ctrl+F11** rereads `[cruise]`, `[hud]`, `[hotkeys]`, `input/double_tap_ms` and `input/analog_kickdown` from the installed INI. The native HUD confirms the new state or reports a reload failure when available. The indicator for shortcuts is independent of the selected-mode notification setting. The toggle applies for the current SDK session. `[plugin] enabled`, `[logging]` and `input/controls_file` are read during initialization.
+
+In `[hotkeys]`, `toggle_fkey=10` and `reload_fkey=11` select the function keys paired with Ctrl. Use 1–12 for F1–F12 or 0 to disable the shortcut. If both shortcuts use the same active key, reload uses F11, or F10 when toggle already uses F11.
+
 Edit `bin/win_x64/plugins/road_trip_shift/road_trip_shift.ini` while ATS is closed, then restart:
 
 | Section / key | Default | Meaning |

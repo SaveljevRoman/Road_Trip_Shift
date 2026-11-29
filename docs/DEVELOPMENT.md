@@ -56,9 +56,17 @@ The minimum hold is 8 seconds; release requires 3 continuous seconds of eased lo
 
 The adjacent native caller clamps a chooser result to the current gear plus/minus one after our hook returns; the direct caller stores the result directly. The two existing hooks now capture stock candidates and plugin returns into atomic snapshots. `GEAR_CHOICE` is emitted on the SDK thread when a candidate changes, with at most a periodic 1.5-second repeat for unchanged active decisions. `GEAR_CHANGED` records observed gear transitions. This is diagnostic only: no extra hook sites, altered maps or forced gear targets are introduced. Candidates and final selected gears must not be conflated.
 
+The development build also matches a direct ceiling-limited upshift to the actually engaged gear, independently of logging. A matching decision can span neutral and expires after one second, another engaged gear or a guard reset. It ends the upshift trial without changing the ceiling or extending its hold. A matching stock call cannot disambiguate which decision led to engagement, so that shift also ends the trial. The adjacent path reaches the same next gear whenever both chooser results are above the current gear, and a return of the current gear blocks the upshift entirely. A short mutex serializes feedback with guard updates and resets. Stock chooser calls and logging run outside the lock.
+
 Traffic-following cruise may command a lower actual speed than its displayed setpoint. A speed drop alone does not establish insufficient engine power. Logging brake/input/load helps interpret traces, but does not expose every internal native decision.
 
 ## Validation and known limits
+
+### Runtime controls and foreground I/O
+
+The session toggle gates the existing hooks through `scope` and clears transient kickdown, cruise recovery and guard state. It keeps telemetry active during the stock-gearbox comparison. Settings reload uses a coalescing read worker and applies a finished snapshot at frame end. The native keyed HUD gives toggle messages priority over reload confirmations and checks live pointers only when a notification needs display or expiry.
+
+The background log writer owns `RollingLog` and the status file. SDK callbacks submit formatted records to a queue of up to 1024 pending entries and preserve the latest status snapshot. A stalled writer can drop new journal/CSV records and emits `LOG_QUEUE_DROPPED` when it drains. Status is published by replacing a completed temporary file. Shutdown waits up to 500 ms for log drain. A subsequent initialization refuses to start a second writer while the first still runs. Rare lifecycle messages still pass through the game-owned SDK log callback. Windows process-memory queries remain in frame end on the configured interval.
 
 ### Bounded diagnostics in 0.3.1
 

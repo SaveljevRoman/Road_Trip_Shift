@@ -4,7 +4,7 @@
 
 The PR test build requests a small notification through ATS's own HUD. No separate window, graphics hook, ImGui, OBS or companion process is used. The first observation of the selected transmission mode is silent. A later actual setting change requests grey **Off**, green **Eco**, blue **Normal** or red **High Power** text. Unknown settings say **Custom**. Temporary kickdown and cruise recovery do not create setting-change notifications.
 
-Rapid cycling replaces one keyed request and restarts its timer. Default lifetime is approximately 2.5 seconds including the game's native expiry delay. A change made in the settings menu is deferred until driving resumes. An existing notification expires on pause/focus loss, vehicle change or shutdown. Only supported vehicles and an enabled plugin request notices. HUD placement, scale, animation and visibility follow the game's own notification system and user settings; this version does not supply independent positioning or scaling. Other higher-priority game notifications can delay or suppress the notice.
+Rapid cycling replaces one keyed request and restarts its timer. Default lifetime is approximately 2.5 seconds including the game's native expiry delay. A change made in the settings menu is deferred until driving resumes. An existing notification expires on pause/focus loss, vehicle change or shutdown. With the plugin and mode notifications enabled, the selected mode can appear on any vehicle. HUD placement, scale, animation and visibility follow the game's own notification system and user settings. Other higher-priority game notifications can delay or suppress the notice.
 
 Existing INI files need no edits. Optional settings in `road_trip_shift/road_trip_shift.ini`:
 
