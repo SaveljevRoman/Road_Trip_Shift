@@ -15,7 +15,7 @@
 #include "controls.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.4.11 experimental";
+static constexpr auto VERSION="0.4.12 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -31,6 +31,8 @@ static std::atomic<Request> request{Idle};
 static std::atomic<bool> power_device_active{},power_read{};
 static std::atomic<ULONGLONG> power_axis_until{};
 static std::atomic<uintptr_t> brake_actor{};
+static constexpr int min_brake=10,default_brake=20,max_brake=40;
+static std::atomic<int> brake_tenths{default_brake};
 static bool foreground,paused=true,enabled=true,patched,power_device_registered;
 static roadtrip::KeyboardBinding keyboard_binding,brake_binding;
 #include "ats/keyboard.h"
@@ -41,7 +43,10 @@ static uintptr_t shown;
 static ULONGLONG hide_at,confirm_at;
 static std::wstring ini;
 static unsigned kick_key,interval=300;
-static bool boost_enabled=true,automatic,editing,waiting;
+static bool boost_enabled=true,automatic,waiting;
+enum class Menu {Closed,Home,Kickdown,Brake};
+static Menu menu=Menu::Closed;
+static int draft_brake=default_brake;
 static int delivered=-1;
 static roadtrip::Controls controls;
 static float speed,brake,throttle,selected;
@@ -72,11 +77,33 @@ static void reset_controls() {
 }
 static void leave_drive() {
     reset_controls();
-    editing=false;waiting=false;
+    menu=Menu::Closed;waiting=false;
     edit_key={};toggle_key={};reload_key={};
     hide();
 }
+static int read_brake(int fallback) {
+    wchar_t text[16]={};
+    GetPrivateProfileStringW(L"input",L"brake_intensity",L"",text,16,ini.c_str());
+    // Store decimal tenths without depending on the Windows locale.
+    if(text[0]<L'1' || text[0]>L'4')return fallback;
+    int value=10*(text[0]-L'0');
+    if(text[1]){
+        if((text[1]!=L'.' && text[1]!=L',') || text[2]<L'0' || text[2]>L'9' || text[3])return fallback;
+        value+=int(text[2]-L'0');
+    }
+    return value<=max_brake?value:fallback;
+}
+static bool save_brake(int value) {
+    if(value<min_brake || value>max_brake)return false;
+    wchar_t text[8];
+    swprintf(text,8,L"%d.%d",value/10,value%10);
+    if(!WritePrivateProfileStringW(L"input",L"brake_intensity",text,ini.c_str()) ||
+       read_brake(-1)!=value)return false;
+    brake_tenths=value;
+    return true;
+}
 static void load_settings() {
+    brake_tenths=read_brake(default_brake);
     // Older modifiers and unrelated sections never supply a key.
     kick_key=GetPrivateProfileIntW(L"commands",L"kickdown_vk",0,ini.c_str());
     if(kick_key>254)kick_key=0;
@@ -102,31 +129,64 @@ static const char *conflict(unsigned key) {
     if(matches(brake_binding,key))return "Эта клавиша занята тормозом";
     return nullptr;
 }
-static void show_binding(const char *hint) {
-    std::string text="Кикдаун ["+(kick_key?label(kick_key):"—")+"]  "+hint;
-    if(!show(text.c_str(),editing)){
+static std::string settings_text(const char *hint) {
+    const int value=menu==Menu::Brake?draft_brake:brake_tenths.load();
+    const auto intensity=std::to_string(value/10)+"."+std::to_string(value%10);
+    const auto key=kick_key?label(kick_key):std::string("—");
+    const char *state=!boost_enabled?" (выкл.)":!brake_hook_ready?" (недоступен)":"";
+    if(menu!=Menu::Closed && *hint && menu!=Menu::Home)return hint;
+    if(menu==Menu::Brake)
+        return "Тормоз ["+intensity+"]"+state+"  -/+  Enter: OK  Backspace: 2.0  Esc";
+    if(menu==Menu::Kickdown)return "Кикдаун ["+key+"]  Новая клавиша / Del / Esc";
+    const auto prefix=menu==Menu::Home?"1 Кикдаун [":"Кикдаун [";
+    const auto middle=menu==Menu::Home?"]   2 Тормоз [":"]   Тормоз [";
+    return prefix+key+middle+intensity+"]"+state+"  "+hint;
+}
+static void show_settings(const char *hint) {
+    if(!show(settings_text(hint).c_str(),menu!=Menu::Closed)){
         log("Road Trip Shift: HUD unavailable");
-        editing=false;
+        menu=Menu::Closed;
     }
 }
-static void capture() {
+// Return a notification only when the HUD needs updating.
+static const char *capture() {
     unsigned candidate=0;
     for(unsigned key=8;key<255;++key){
         if(key==VK_SHIFT || key==VK_CONTROL || key==VK_MENU || !down(key))continue;
-        if(candidate){waiting=true;return;}
+        if(candidate){waiting=true;return nullptr;}
         candidate=key;
     }
-    if(!candidate){waiting=false;return;}
-    if(waiting)return;
+    if(!candidate){waiting=false;return nullptr;}
+    if(waiting)return nullptr;
     waiting=true;
-    if(candidate==VK_ESCAPE){editing=false;hide();return;}
-    if(candidate==VK_DELETE)candidate=0;
-    if(candidate && (!keyboard_binding.valid || !brake_binding.valid)){
-        show_binding("Не найдены клавиши газа и тормоза");return;
+    if(candidate==VK_ESCAPE){menu=Menu::Closed;return "Отмена";}
+    if(menu==Menu::Home){
+        if(candidate=='1')menu=Menu::Kickdown;
+        else if(candidate=='2'){draft_brake=brake_tenths.load();menu=Menu::Brake;}
+        else return nullptr;
+        return "";
     }
-    if(auto error=conflict(candidate)){show_binding(error);return;}
-    if(!save_key(candidate)){show_binding("Ошибка записи INI");return;}
-    editing=false;show_binding(candidate?"Сохранено":"Очищено");
+    if(menu==Menu::Brake){
+        switch(candidate){
+            case VK_LEFT:case VK_OEM_MINUS:case VK_SUBTRACT:
+                draft_brake=std::max(min_brake,draft_brake-1);return "";
+            case VK_RIGHT:case VK_OEM_PLUS:case VK_ADD:
+                draft_brake=std::min(max_brake,draft_brake+1);return "";
+            case VK_BACK:draft_brake=default_brake;return "";
+            case VK_RETURN:
+                if(!save_brake(draft_brake))return "Ошибка записи INI";
+                break;
+            default:return nullptr;
+        }
+    }else if(menu==Menu::Kickdown){
+        if(candidate==VK_DELETE)candidate=0;
+        if(candidate && (!keyboard_binding.valid || !brake_binding.valid))
+            return "Не найдены клавиши газа и тормоза";
+        if(auto error=conflict(candidate))return error;
+        if(!save_key(candidate))return "Ошибка записи INI";
+    }else return nullptr;
+    menu=Menu::Closed;
+    return "Сохранено";
 }
 static void refresh_keys(ULONGLONG now) {
     if(reload_bindings || now-last_binding_check>=1000){
@@ -210,22 +270,22 @@ static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
     refresh_keys(now);
     if(hide_at && now>=hide_at)hide();
     const bool parked=speed_valid && std::fabs(speed)<0.01f;
-    if(editing){
+    if(menu!=Menu::Closed){
         if(!parked || shown!=hud.manager())leave_drive();
-        else capture();
+        else if(auto hint=capture())show_settings(hint);
         return;
     }
     const bool ctrl=down(VK_CONTROL);
     if(toggle_key.press(ctrl,down(VK_F10))){
         enabled=!enabled;reset_controls();show(enabled?"Road Trip Shift ON":"Road Trip Shift OFF");
     }
-    if(reload_key.press(ctrl,down(VK_F11))){load_settings();reload_bindings=true;show_binding("INI");}
+    if(reload_key.press(ctrl,down(VK_F11))){load_settings();reload_bindings=true;show_settings("INI");}
     if(edit_key.press(ctrl,down(VK_F8))){
         if(parked){
-            reset_controls();editing=waiting=true;
-            show_binding("Новая клавиша / Del / Esc");return;
+            reset_controls();menu=Menu::Home;waiting=true;
+            show_settings("Esc");return;
         }
-        show_binding("Изменить на стоянке");
+        show_settings("Изменить на стоянке");
     }
     if(!enabled)return;
     if(original_reader && adaptive_var){

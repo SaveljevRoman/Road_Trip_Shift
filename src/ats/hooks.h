@@ -38,7 +38,7 @@ static unsigned char *abs_jump(void *target) {
 static float read_brake_intensity(void *setting,uintptr_t owner) {
     const uintptr_t target=brake_actor.load(std::memory_order_acquire);
     if(target && owner==target) {
-        return 2.0f;
+        return brake_tenths.load(std::memory_order_relaxed)/10.f;
     }
     return original_brake_reader(setting);
 }

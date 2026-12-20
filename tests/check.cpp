@@ -88,7 +88,7 @@ static void test_cruise() {
         power_input_activity(0,nullptr);frame(true,true,false);
         power_input_activity(1,nullptr);frame(true,true,false);frame(false,false,false);
         pressed_keys[VK_CONTROL]=pressed_keys[VK_F8]=true;
-        frame(false,false,false);assert(!editing);
+        frame(false,false,false);assert(menu==Menu::Closed);
         pressed_keys[VK_CONTROL]=pressed_keys[VK_F8]=false;
     }
     assert(restore());
@@ -146,14 +146,51 @@ int wmain(int argc,wchar_t **argv) {
     assert(save_key(VK_LMENU));load_settings();assert(kick_key==VK_LMENU);
     assert(save_key(VK_RMENU));load_settings();assert(kick_key==VK_RMENU);
     assert(save_key(0));load_settings();assert(!kick_key);
-    editing=waiting=true;pressed_keys[VK_LMENU]=true;
+    auto tap=[](unsigned key){
+        pressed_keys[key]=true;
+        auto message=capture();
+        assert(!capture()); // held key must not repeat
+        pressed_keys[key]=false;assert(!capture());
+        return message;
+    };
+    menu=Menu::Home;waiting=true;pressed_keys[VK_LMENU]=true;
     capture();assert(!kick_key && waiting);
     pressed_keys[VK_LMENU]=false;capture();assert(!waiting);
-    pressed_keys[VK_LMENU]=true;capture();assert(kick_key==VK_LMENU && !editing);
-    pressed_keys[VK_LMENU]=false;editing=true;capture();
-    pressed_keys[VK_ESCAPE]=true;capture();assert(!editing && kick_key==VK_LMENU);
-    pressed_keys[VK_ESCAPE]=false;editing=true;capture();
-    pressed_keys[VK_DELETE]=true;capture();assert(!editing && !kick_key);
+    tap('1');tap(VK_LMENU);assert(kick_key==VK_LMENU && menu==Menu::Closed);
+    menu=Menu::Home;tap('1');tap(VK_ESCAPE);
+    assert(menu==Menu::Closed && kick_key==VK_LMENU);
+    assert(brake_tenths==20);
+    menu=Menu::Home;tap('2');
+    assert(menu==Menu::Brake && settings_text("").find("2.0")!=std::string::npos);
+    tap(VK_LEFT);assert(draft_brake==19 && brake_tenths==20);
+    tap(VK_ESCAPE);assert(menu==Menu::Closed && brake_tenths==20 && read_brake(-1)==-1);
+    menu=Menu::Home;tap('2');tap(VK_OEM_PLUS);tap(VK_ADD);tap(VK_RIGHT);
+    assert(draft_brake==23 && brake_tenths==20);
+    tap(VK_RETURN);assert(menu==Menu::Closed && brake_tenths==23);
+    brake_tenths=20;load_settings();assert(brake_tenths==23 && kick_key==VK_LMENU);
+    brake_actor=42;
+    assert(read_brake_intensity(&stock,42)==2.3f && read_brake_intensity(&stock,43)==stock);
+    reset_controls();assert(read_brake_intensity(&stock,42)==stock);
+    menu=Menu::Home;tap('2');
+    for(int i=0;i<50;i++)tap(VK_SUBTRACT);
+    assert(draft_brake==10);
+    for(int i=0;i<50;i++)tap(VK_RIGHT);
+    assert(draft_brake==40);
+    tap(VK_BACK);assert(draft_brake==20);
+    tap(VK_OEM_MINUS);assert(draft_brake==19);
+    leave_drive();assert(menu==Menu::Closed && brake_tenths==23);
+    for(int v=10;v<=40;++v){assert(save_brake(v));load_settings();assert(brake_tenths==v);}
+    assert(!save_brake(9) && !save_brake(41));
+    for(auto invalid:{L"4.1",L"0",L"nan",L"2.13",L"1.0x"}){
+        assert(WritePrivateProfileStringW(L"input",L"brake_intensity",invalid,name));
+        load_settings();assert(brake_tenths==20);
+    }
+    menu=Menu::Home;tap('1');tap(VK_DELETE);assert(menu==Menu::Closed && !kick_key);
+    ini=std::wstring(name)+L"\\no.ini";
+    menu=Menu::Home;tap('2');tap(VK_RIGHT);
+    assert(!strcmp(tap(VK_RETURN),"Ошибка записи INI") && menu==Menu::Brake && brake_tenths==20);
+    tap(VK_ESCAPE);
+    puts("PASS: HUD brake editing, release gate, 31 levels, cancel, reset, owner, invalid input and failed write");
     DeleteFileW(name);
     assert(conflict(VK_F8) && conflict('W') && conflict('S') && !conflict(VK_LMENU));
     puts("PASS: manual/auto transitions, blocked input, double brake + owner, binding changes and legacy INI");
