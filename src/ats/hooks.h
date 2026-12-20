@@ -28,7 +28,6 @@ static Request current() {
 static float read_mode(void *var) {
     const float stock=original_reader(var);
     if(current()!=Power)return stock;
-    power_read.store(true,std::memory_order_relaxed);
     return roadtrip::high_power;
 }
 static unsigned char *abs_jump(void *target) {

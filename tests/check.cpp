@@ -8,7 +8,18 @@ static DWORD simulated_window(HWND,DWORD *pid){
 }
 #define GetAsyncKeyState simulated_key
 #define GetWindowThreadProcessId simulated_window
+#include "ats/native_hud.h"
+namespace roadtrip {
+struct TestHud : NativeHud {
+    unsigned messages=0;
+    uintptr_t manager() const {return 1;}
+    bool show(uintptr_t,const char*){++messages;return true;}
+    void expire(uintptr_t){}
+};
+}
+#define NativeHud TestHud
 #include "road_trip_shift.cpp"
+#undef NativeHud
 #undef GetAsyncKeyState
 #undef GetWindowThreadProcessId
 #include <cassert>
@@ -53,7 +64,10 @@ static void test_cruise() {
         pressed_keys[w]=gas;pressed_keys[VK_LMENU]=alt;
         frame_start(0,nullptr,nullptr);
         brake_sample=speed_valid=true;brake=stop?1:0;speed=20;
+        unsigned before=hud.messages;
+        bool program_change=selected_valid && ::selected!=selected;
         frame_end(0,nullptr,nullptr);
+        assert(hud.messages==before+unsigned(program_change || pressed_keys[VK_F8]));
         scs_input_event_t event{};
         unsigned count=0;
         while(power_input_event(&event,0,nullptr)==SCS_RESULT_ok){
@@ -63,7 +77,7 @@ static void test_cruise() {
         }
         assert(axis==int(expect) && count<=1);
         assert(read_mode(&selected)==(expect?roadtrip::high_power:selected));
-        assert(power_read==expect);
+        assert(current()==(expect?Power:Idle));
         for(auto probe:probes) {
             actor[0x204]=0;assert(probe(actor)==1);
             actor[0x204]=1;assert(probe(actor)==int(expect));
@@ -91,6 +105,8 @@ static void test_cruise() {
         frame(false,false,false);assert(menu==Menu::Closed);
         pressed_keys[VK_CONTROL]=pressed_keys[VK_F8]=false;
     }
+    assert(hud.messages==5); // two selected program changes and three F8 previews
+    puts("PASS: silent kickdown and release, program changes and settings preview still visible");
     assert(restore());
     for(unsigned i=0;i<3;i++)assert(!memcmp(page+patches[i].rva,variants[i],7));
     assert(thunk_memory.reset());

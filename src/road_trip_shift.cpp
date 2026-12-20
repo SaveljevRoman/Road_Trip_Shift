@@ -15,7 +15,7 @@
 #include "controls.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.4.12 experimental";
+static constexpr auto VERSION="0.4.13 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -28,7 +28,7 @@ static void log(const char *fmt,...) {
 // One request drives both the SDK axis and the native mode reader.
 enum Request : unsigned char {Idle,Power};
 static std::atomic<Request> request{Idle};
-static std::atomic<bool> power_device_active{},power_read{};
+static std::atomic<bool> power_device_active{};
 static std::atomic<ULONGLONG> power_axis_until{};
 static std::atomic<uintptr_t> brake_actor{};
 static constexpr int min_brake=10,default_brake=20,max_brake=40;
@@ -40,7 +40,7 @@ static roadtrip::KeyboardBinding keyboard_binding,brake_binding;
 
 static roadtrip::NativeHud hud;
 static uintptr_t shown;
-static ULONGLONG hide_at,confirm_at;
+static ULONGLONG hide_at;
 static std::wstring ini;
 static unsigned kick_key,interval=300;
 static bool boost_enabled=true,automatic,waiting;
@@ -49,7 +49,7 @@ static Menu menu=Menu::Closed;
 static int draft_brake=default_brake;
 static int delivered=-1;
 static roadtrip::Controls controls;
-static float speed,brake,throttle,selected;
+static float speed,brake,selected;
 static bool speed_valid,brake_sample,selected_valid;
 static roadtrip::Shortcut edit_key,toggle_key,reload_key;
 
@@ -72,7 +72,7 @@ static void show_program() {
     else show(std::fabs(selected)<0.001f?"КПП: адаптация выкл.":"КПП: другой режим");
 }
 static void reset_controls() {
-    request=Idle;power_axis_until=0;power_read=false;confirm_at=0;
+    request=Idle;power_axis_until=0;
     brake_actor=0;controls={};
 }
 static void leave_drive() {
@@ -221,7 +221,7 @@ static void SCSAPIFUNC activity(scs_event_t event,const void*,scs_context_t) {
 static void SCSAPIFUNC frame_start(scs_event_t,const void *info,scs_context_t) {
     auto start=static_cast<const scs_telemetry_frame_start_t*>(info);
     if(start && (start->flags&SCS_TELEMETRY_FRAME_START_FLAG_timer_restart))leave_drive();
-    speed_valid=brake_sample=false;throttle=-1;
+    speed_valid=brake_sample=false;
 }
 static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_context_t context) {
     if(!v || v->type!=SCS_VALUE_TYPE_float || !std::isfinite(v->value_float.value))return;
@@ -229,7 +229,6 @@ static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_co
     switch((intptr_t)context){
         case 0:speed=value;speed_valid=true;break;
         case 1:brake=value;brake_sample=value>=0 && value<=1;break;
-        case 2:throttle=value;break;
     }
 }
 static void update_outputs(ULONGLONG now) {
@@ -246,21 +245,8 @@ static void update_outputs(ULONGLONG now) {
     const bool ready=patched && selected_valid && power_device_registered && power_device_active &&
                      reliable && brake==0 && !stop_key && !conflict(kick_key);
     const bool power=controls.kickdown(automatic,held,gas,ready);
-    const bool was_power=request==Power;
-    if(!power || !was_power)power_read=false;
     power_axis_until=power?now+250:0;
     request=power?Power:Idle;
-    if(power && !was_power){
-        show("<color value=FF6666FF>Запрос: High Power + 100%</color>");
-        confirm_at=now+350;
-    }else if(was_power && !power)show_program();
-    if(power && confirm_at && now>=confirm_at){
-        char status[180],input[32]="?";
-        if(throttle>=0)snprintf(input,sizeof input,"%.0f%%",100.f*throttle);
-        snprintf(status,sizeof status,"<color value=FF6666FF>High Power %s | Газ %s</color>",
-                 power_read?"OK":"?",input);
-        show(status);confirm_at=0;
-    }
 }
 static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
     DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
@@ -344,8 +330,8 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
        !subscribe(SCS_TELEMETRY_EVENT_started,activity) || !subscribe(SCS_TELEMETRY_EVENT_paused,activity) ||
        !subscribe(SCS_TELEMETRY_EVENT_frame_start,frame_start) || !subscribe(SCS_TELEMETRY_EVENT_frame_end,frame_end))
         return SCS_RESULT_generic_error;
-    const char *names[]={"truck.speed","truck.input.brake","truck.input.throttle"};
-    for(int i=0;i<3;i++){
+    const char *names[]={"truck.speed","truck.input.brake"};
+    for(int i=0;i<2;i++){
         auto flags=SCS_TELEMETRY_CHANNEL_FLAG_each_frame|SCS_TELEMETRY_CHANNEL_FLAG_no_value;
         if(api->register_for_channel(names[i],SCS_U32_NIL,SCS_VALUE_TYPE_float,flags,sample,(void*)(intptr_t)i)!=SCS_RESULT_ok)
             log("Unavailable: %s",names[i]);
