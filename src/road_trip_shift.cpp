@@ -1,0 +1,307 @@
+// Road Trip Shift • ATS Windows x64
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <string>
+#include "scssdk_telemetry.h"
+#include "scssdk_input.h"
+#include "common/scssdk_telemetry_common_configs.h"
+#include "controls.h"
+#include "ats/keyboard_binding.h"
+
+static constexpr auto VERSION="0.4.11 experimental";
+static HMODULE module_handle;
+static scs_log_t game_log;
+static void log(const char *fmt,...) {
+    if(!game_log)return;
+    char line[512];
+    va_list ap;va_start(ap,fmt);vsnprintf(line,sizeof line,fmt,ap);va_end(ap);
+    game_log(SCS_LOG_TYPE_message,line);
+}
+
+// One request drives both the SDK axis and the native mode reader.
+enum Request : unsigned char {Idle,Power};
+static std::atomic<Request> request{Idle};
+static std::atomic<bool> power_device_active{},power_read{};
+static std::atomic<ULONGLONG> power_axis_until{};
+static std::atomic<uintptr_t> brake_actor{};
+static bool foreground,paused=true,enabled=true,patched,power_device_registered;
+static roadtrip::KeyboardBinding keyboard_binding,brake_binding;
+#include "ats/keyboard.h"
+#include "ats/hooks.h"
+
+static roadtrip::NativeHud hud;
+static uintptr_t shown;
+static ULONGLONG hide_at,confirm_at;
+static std::wstring ini;
+static unsigned kick_key,interval=300;
+static bool boost_enabled=true,automatic,editing,waiting;
+static int delivered=-1;
+static roadtrip::Controls controls;
+static float speed,brake,throttle,selected;
+static bool speed_valid,brake_sample,selected_valid;
+static roadtrip::Shortcut edit_key,toggle_key,reload_key;
+
+static void hide() {
+    if(shown && hud.manager()==shown)hud.expire(shown);
+    shown=hide_at=0;
+}
+static bool show(const char *message,bool persistent=false) {
+    auto manager=hud.manager();
+    if(!manager || !hud.show(manager,message))return false;
+    shown=manager;
+    hide_at=persistent?0:GetTickCount64()+2200;
+    return true;
+}
+static void show_program() {
+    if(!selected_valid)return;
+    if(std::fabs(selected-10.f)<0.001f)show("<color value=60D080FF>КПП: Economy</color>");
+    else if(std::fabs(selected-3.f)<0.001f)show("<color value=60AAFFFF>КПП: Normal</color>");
+    else if(std::fabs(selected-roadtrip::high_power)<0.001f)show("<color value=FF6666FF>КПП: High Power</color>");
+    else show(std::fabs(selected)<0.001f?"КПП: адаптация выкл.":"КПП: другой режим");
+}
+static void reset_controls() {
+    request=Idle;power_axis_until=0;power_read=false;confirm_at=0;
+    brake_actor=0;controls={};
+}
+static void leave_drive() {
+    reset_controls();
+    editing=false;waiting=false;
+    edit_key={};toggle_key={};reload_key={};
+    hide();
+}
+static void load_settings() {
+    // Older modifiers and unrelated sections never supply a key.
+    kick_key=GetPrivateProfileIntW(L"commands",L"kickdown_vk",0,ini.c_str());
+    if(kick_key>254)kick_key=0;
+    interval=std::clamp(GetPrivateProfileIntW(L"input",L"double_tap_ms",300,ini.c_str()),100u,700u);
+    boost_enabled=GetPrivateProfileIntW(L"input",L"brake_boost",1,ini.c_str())!=0;
+    reset_controls();
+}
+static bool save_key(unsigned key) {
+    if(!WritePrivateProfileStringW(L"commands",L"kickdown_vk",std::to_wstring(key).c_str(),ini.c_str()) ||
+       GetPrivateProfileIntW(L"commands",L"kickdown_vk",999,ini.c_str())!=key)return false;
+    kick_key=key;
+    return true;
+}
+static const char *conflict(unsigned key) {
+    if(!key)return nullptr;
+    switch(key){
+        case VK_ESCAPE: case VK_DELETE: case VK_F8: case VK_F10: case VK_F11:
+        case VK_LWIN: case VK_RWIN: case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+        case VK_SHIFT: case VK_MENU: return "Служебная клавиша";
+    }
+    if(key<8 || key>254)return "Недоступная клавиша";
+    if(matches(keyboard_binding,key))return "Эта клавиша занята газом";
+    if(matches(brake_binding,key))return "Эта клавиша занята тормозом";
+    return nullptr;
+}
+static void show_binding(const char *hint) {
+    std::string text="Кикдаун ["+(kick_key?label(kick_key):"—")+"]  "+hint;
+    if(!show(text.c_str(),editing)){
+        log("Road Trip Shift: HUD unavailable");
+        editing=false;
+    }
+}
+static void capture() {
+    unsigned candidate=0;
+    for(unsigned key=8;key<255;++key){
+        if(key==VK_SHIFT || key==VK_CONTROL || key==VK_MENU || !down(key))continue;
+        if(candidate){waiting=true;return;}
+        candidate=key;
+    }
+    if(!candidate){waiting=false;return;}
+    if(waiting)return;
+    waiting=true;
+    if(candidate==VK_ESCAPE){editing=false;hide();return;}
+    if(candidate==VK_DELETE)candidate=0;
+    if(candidate && (!keyboard_binding.valid || !brake_binding.valid)){
+        show_binding("Не найдены клавиши газа и тормоза");return;
+    }
+    if(auto error=conflict(candidate)){show_binding(error);return;}
+    if(!save_key(candidate)){show_binding("Ошибка записи INI");return;}
+    editing=false;show_binding(candidate?"Сохранено":"Очищено");
+}
+static void refresh_keys(ULONGLONG now) {
+    if(reload_bindings || now-last_binding_check>=1000){
+        reload_bindings=false;last_binding_check=now;binding_worker.request();
+    }
+    roadtrip::BindingLoad next;
+    if(!binding_worker.take(next))return;
+    if(next.binding.scans!=keyboard_binding.scans || next.brake_binding.scans!=brake_binding.scans)
+        reset_controls();
+    keyboard_binding=std::move(next.binding);
+    brake_binding=std::move(next.brake_binding);
+}
+
+static void SCSAPIFUNC configuration(scs_event_t,const void *info,scs_context_t) {
+    auto cfg=static_cast<const scs_telemetry_configuration_t*>(info);
+    if(!cfg || !cfg->id)return;
+    if(!strcmp(cfg->id,SCS_TELEMETRY_CONFIG_controls)){
+        automatic=false;
+        for(auto a=cfg->attributes;a && a->name;++a){
+            if(strcmp(a->name,SCS_TELEMETRY_CONFIG_ATTRIBUTE_shifter_type) || a->value.type!=SCS_VALUE_TYPE_string)continue;
+            const char *type=a->value.value_string.value;
+            automatic=type && (!strcmp(type,SCS_SHIFTER_TYPE_automatic) || !strcmp(type,SCS_SHIFTER_TYPE_arcade));
+            break;
+        }
+    }else if(strcmp(cfg->id,"truck") && strcmp(cfg->id,"car"))return;
+    leave_drive();reload_bindings=true;
+}
+static void SCSAPIFUNC activity(scs_event_t event,const void*,scs_context_t) {
+    paused=event==SCS_TELEMETRY_EVENT_paused;
+    leave_drive();reload_bindings=true;
+}
+static void SCSAPIFUNC frame_start(scs_event_t,const void *info,scs_context_t) {
+    auto start=static_cast<const scs_telemetry_frame_start_t*>(info);
+    if(start && (start->flags&SCS_TELEMETRY_FRAME_START_FLAG_timer_restart))leave_drive();
+    speed_valid=brake_sample=false;throttle=-1;
+}
+static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_context_t context) {
+    if(!v || v->type!=SCS_VALUE_TYPE_float || !std::isfinite(v->value_float.value))return;
+    float value=v->value_float.value;
+    switch((intptr_t)context){
+        case 0:speed=value;speed_valid=true;break;
+        case 1:brake=value;brake_sample=value>=0 && value<=1;break;
+        case 2:throttle=value;break;
+    }
+}
+static void update_outputs(ULONGLONG now) {
+    const bool stop_key=keyboard_action_held(brake_binding);
+    const bool reliable=brake_binding.valid && brake_sample;
+    const bool boost=controls.brake.update(now,stop_key,reliable && boost_enabled && brake_hook_ready,interval);
+    auto owner=boost && brake>0?player_brake_owner():0;
+    const auto previous=brake_actor.load();
+    if(previous && previous!=owner){controls.brake={};owner=0;}
+    brake_actor=owner;
+
+    const bool held=down(kick_key);
+    const bool gas=keyboard_action_held(keyboard_binding);
+    const bool ready=patched && selected_valid && power_device_registered && power_device_active &&
+                     reliable && brake==0 && !stop_key && !conflict(kick_key);
+    const bool power=controls.kickdown(automatic,held,gas,ready);
+    const bool was_power=request==Power;
+    if(!power || !was_power)power_read=false;
+    power_axis_until=power?now+250:0;
+    request=power?Power:Idle;
+    if(power && !was_power){
+        show("<color value=FF6666FF>Запрос: High Power + 100%</color>");
+        confirm_at=now+350;
+    }else if(was_power && !power)show_program();
+    if(power && confirm_at && now>=confirm_at){
+        char status[180],input[32]="?";
+        if(throttle>=0)snprintf(input,sizeof input,"%.0f%%",100.f*throttle);
+        snprintf(status,sizeof status,"<color value=FF6666FF>High Power %s | Газ %s</color>",
+                 power_read?"OK":"?",input);
+        show(status);confirm_at=0;
+    }
+}
+static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
+    DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+    foreground=pid==GetCurrentProcessId();
+    if(paused || !foreground){leave_drive();reload_bindings=true;return;}
+    const auto now=GetTickCount64();
+    refresh_keys(now);
+    if(hide_at && now>=hide_at)hide();
+    const bool parked=speed_valid && std::fabs(speed)<0.01f;
+    if(editing){
+        if(!parked || shown!=hud.manager())leave_drive();
+        else capture();
+        return;
+    }
+    const bool ctrl=down(VK_CONTROL);
+    if(toggle_key.press(ctrl,down(VK_F10))){
+        enabled=!enabled;reset_controls();show(enabled?"Road Trip Shift ON":"Road Trip Shift OFF");
+    }
+    if(reload_key.press(ctrl,down(VK_F11))){load_settings();reload_bindings=true;show_binding("INI");}
+    if(edit_key.press(ctrl,down(VK_F8))){
+        if(parked){
+            reset_controls();editing=waiting=true;
+            show_binding("Новая клавиша / Del / Esc");return;
+        }
+        show_binding("Изменить на стоянке");
+    }
+    if(!enabled)return;
+    if(original_reader && adaptive_var){
+        const auto value=original_reader(adaptive_var);
+        bool changed=selected_valid && std::fabs(selected-value)>0.00001f;
+        selected=value;selected_valid=std::isfinite(value);
+        if(changed)show_program();
+    }
+    update_outputs(now);
+}
+
+static void SCSAPIFUNC power_input_activity(scs_u8_t active,scs_context_t) {
+    power_device_active=active!=0;delivered=-1;reset_controls();
+}
+static scs_result_t SCSAPIFUNC power_input_event(scs_input_event_t *event,scs_u32_t flags,scs_context_t) {
+    if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation)power_input_activity(1,nullptr);
+    int target=current()==Power;
+    if(target==delivered)return SCS_RESULT_not_found;
+    delivered=target;event->input_index=0;event->value_float.value=float(target);
+    return SCS_RESULT_ok;
+}
+extern "C" __declspec(dllexport) SCSAPI_RESULT scs_input_init(scs_u32_t version,const scs_input_init_params_t *params) {
+    if(!params || version!=SCS_INPUT_VERSION_1_00)return SCS_RESULT_unsupported;
+    auto api=static_cast<const scs_input_init_params_v100_t*>(params);
+    if(!api->common.game_id || strcmp(api->common.game_id,"ats") || !api->register_device)return SCS_RESULT_unsupported;
+    static const scs_input_device_input_t throttle_axis={"aforward","Kickdown",SCS_VALUE_TYPE_float,0};
+    static const scs_input_device_t device={"road_trip_shift","Road Trip Shift",SCS_INPUT_DEVICE_TYPE_semantical,
+        1,&throttle_axis,nullptr,power_input_activity,power_input_event};
+    power_input_activity(0,nullptr);
+    auto result=api->register_device(&device);
+    power_device_registered=result==SCS_RESULT_ok;
+    return result;
+}
+extern "C" __declspec(dllexport) SCSAPI_VOID scs_input_shutdown() {
+    power_device_registered=false;power_input_activity(0,nullptr);
+}
+extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t version,const scs_telemetry_init_params_t *params) {
+    if(!params || SCS_GET_MAJOR_VERSION(version)!=1)return SCS_RESULT_unsupported;
+    auto api=static_cast<const scs_telemetry_init_params_v100_t*>(params);
+    if(!api->common.game_id || strcmp(api->common.game_id,"ats"))return SCS_RESULT_unsupported;
+    game_log=api->common.log;
+    wchar_t file[MAX_PATH]={};
+    auto len=GetModuleFileNameW(module_handle,file,MAX_PATH);
+    if(!len || len>=MAX_PATH)return SCS_RESULT_generic_error;
+    std::wstring folder(file);
+    folder.resize(folder.find_last_of(L'\\')+1);
+    folder+=L"road_trip_shift";CreateDirectoryW(folder.c_str(),nullptr);
+    ini=folder+L"\\road_trip_shift.ini";
+    enabled=GetPrivateProfileIntW(L"plugin",L"enabled",1,ini.c_str())!=0;
+    paused=true;automatic=selected_valid=false;
+    load_settings();init_input_paths(ini.c_str());
+    auto subscribe=[&](scs_event_t e,scs_telemetry_event_callback_t fn){
+        return api->register_for_event(e,fn,nullptr)==SCS_RESULT_ok;
+    };
+    if(!subscribe(SCS_TELEMETRY_EVENT_configuration,configuration) ||
+       !subscribe(SCS_TELEMETRY_EVENT_started,activity) || !subscribe(SCS_TELEMETRY_EVENT_paused,activity) ||
+       !subscribe(SCS_TELEMETRY_EVENT_frame_start,frame_start) || !subscribe(SCS_TELEMETRY_EVENT_frame_end,frame_end))
+        return SCS_RESULT_generic_error;
+    const char *names[]={"truck.speed","truck.input.brake","truck.input.throttle"};
+    for(int i=0;i<3;i++){
+        auto flags=SCS_TELEMETRY_CHANNEL_FLAG_each_frame|SCS_TELEMETRY_CHANNEL_FLAG_no_value;
+        if(api->register_for_channel(names[i],SCS_U32_NIL,SCS_VALUE_TYPE_float,flags,sample,(void*)(intptr_t)i)!=SCS_RESULT_ok)
+            log("Unavailable: %s",names[i]);
+    }
+    if(!binding_worker.start(binding_source,load_keyboard_binding))log("Cannot read ATS keys");
+    hud.initialize((uintptr_t)GetModuleHandleW(nullptr));
+    patched=install_hooks();
+    log("Road Trip Shift %s HUD=%d kickdown=%d brake=%d",VERSION,hud.ready,patched,brake_hook_ready);
+    return SCS_RESULT_ok;
+}
+extern "C" __declspec(dllexport) SCSAPI_VOID scs_telemetry_shutdown() {
+    paused=true;leave_drive();binding_worker.stop(2000);
+    if(!restore())log("Road Trip Shift: hook restore failed");
+    thunk_memory.reset();patched=brake_hook_ready=false;hud={};game_log=nullptr;
+}
+BOOL WINAPI DllMain(HINSTANCE module,DWORD event,LPVOID) {
+    if(event==DLL_PROCESS_ATTACH){module_handle=module;DisableThreadLibraryCalls(module);}
+    return TRUE;
+}
