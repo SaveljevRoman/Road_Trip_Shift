@@ -16,7 +16,7 @@
 #include "clutch_report.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.4.21 experimental";
+static constexpr auto VERSION="0.4.22 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -38,8 +38,8 @@ static std::atomic<ULONGLONG> power_axis_until{};
 static std::atomic<uintptr_t> brake_actor{};
 static constexpr int min_brake=10,default_brake=20,max_brake=40;
 static std::atomic<int> brake_tenths{default_brake};
-static bool foreground,paused=true,enabled=true,patched,power_device_registered;
-static roadtrip::KeyboardBinding keyboard_binding,brake_binding;
+static bool foreground,paused=true,enabled=true,patched,power_device_registered,ignition_available;
+static roadtrip::KeyboardBinding keyboard_binding,brake_binding,start_binding;
 #include "ats/keyboard.h"
 #include "ats/hooks.h"
 
@@ -52,7 +52,8 @@ static bool boost_enabled=true,waiting;
 enum class Menu {Closed,Home,Kickdown,Brake,Clutch};
 static Menu menu=Menu::Closed;
 static int draft_brake=default_brake;
-static int delivered[2]={-1,-1}; // SDK axes in percent, -1 if unknown
+static int delivered[4]={-1,-1,0,0}; // two axes in percent, two ignition buttons
+static std::atomic<int> start_target{};
 static std::atomic<int> clutch_target{};
 static roadtrip::PedalSample pedals;
 // The optional display and automatic clutch report never drive the controls.
@@ -104,7 +105,7 @@ static void show_program() {
 }
 static void reset_controls() {
     clutch_report.cancel();release_h();
-    request=Idle;power_axis_until=0;clutch_target=0;
+    request=Idle;power_axis_until=0;clutch_target=0;start_target=0;
     brake_actor=0;controls={};
 }
 static void leave_drive() {
@@ -250,6 +251,8 @@ static void refresh_keys(ULONGLONG now) {
         reset_controls();
     keyboard_binding=std::move(next.binding);
     brake_binding=std::move(next.brake_binding);
+    if(start_binding.scans!=next.start_binding.scans){controls.ignition={};start_target=0;}
+    start_binding=std::move(next.start_binding);
 }
 
 static void SCSAPIFUNC configuration(scs_event_t,const void *info,scs_context_t) {
@@ -294,9 +297,11 @@ static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_co
         if(v && v->type==SCS_VALUE_TYPE_s32)engine_gear=v->value_s32.value;
         return;
     }
-    if((intptr_t)context==8 || (intptr_t)context==9){
-        if(v && v->type==SCS_VALUE_TYPE_bool)
-            ((intptr_t)context==8?pedals.running:pedals.parking)=v->value_bool.value!=0;
+    if((intptr_t)context>=8 && (intptr_t)context<=10){
+        if(v && v->type==SCS_VALUE_TYPE_bool){
+            auto &flag=(intptr_t)context==8?pedals.running:(intptr_t)context==9?pedals.parking:pedals.electric;
+            flag=v->value_bool.value!=0;
+        }
         return;
     }
     if(!v || v->type!=SCS_VALUE_TYPE_float || !std::isfinite(v->value_float.value))return;
@@ -344,25 +349,39 @@ static void update_outputs(ULONGLONG now) {
         const bool up=down(VK_LSHIFT)||down(VK_RSHIFT);
         const bool lower=down(VK_LCONTROL)||down(VK_RCONTROL);
         const bool neutral=down('N');
-        lever.update(clutch,up,lower,neutral,speed_valid && std::fabs(speed)<.01f,engine_gear);
+        const bool shortcut=down(VK_F8) || down(VK_F10) || down(VK_F11);
+        lever.update(now,clutch,up,lower,neutral,speed_valid && std::fabs(speed)<.01f,
+                     engine_gear,shortcut || !controls.clutch_armed);
         if(lever.engaged){
-            h_gear=lever.gear;h_until=now+250;h_owner=actor;
+            h_trying=lever.trying || (lever.settle && engine_gear==lever.gear);
+            h_gear=lever.offer(engine_gear);
+            // Expiring a shift must not drop the virtual pedal for one tick.
+            h_until=now+250;
+            h_owner=actor;
         }
     }
     if(!eligible)controls.release={};
     const int target=eligible?controls.release.update(now,clutch,gas || pedals.throttle>0,
         lever.gear,engine_gear,speed_valid?std::fabs(speed):-1.f,pedals.running==0?0.f:engine_rpm):0;
+    const bool start_key=eligible && ignition_available && !matches(start_binding,clutch_key) &&
+        keyboard_action_held(start_binding);
+    const bool can_start=clutch && speed_valid && std::fabs(speed)<.01f && pedals.running==0 &&
+        engine_rpm>=0 && engine_rpm<50 && engine_gear==lever.gear && engine_gear!=0;
+    const bool fully_open=h_applied && clutch_input==100 && clutch_effective==100;
+    start_target=controls.ignition.update(now,start_key,lever.gear,can_start,fully_open,pedals.electric);
     clutch_target=target;
     power_axis_until=(power || target)?now+250:0;
     request=power?Power:target?Clutch:Idle;
     const char *status=!h_mode?"other-mode":!t56?"vehicle-or-ratios":!h_hook_ready?"no-hook":
         !candidate?"key-or-device":!actor?"no-player":t56_actor!=actor?"vehicle-changed":
         !eligible?h_reason.load():!controls.clutch_armed?"release-key":
+        lever.trying?(lever.offer(engine_gear)?"matching":"unload"):
         target && !clutch?(controls.release.launch?"launch":"release"):lever.engaged?"virtual":"ready";
     clutch_report.sample(now,clutch_down,shifter_label,power_device_registered && power_device_active,
                          controls.clutch_armed,clutch,delivered[1],clutch_input,clutch_effective,
                          engine_gear,engine_rpm,speed_valid?std::fabs(speed)*3.6f:-1.f,
-                         status,lever.gear,h_applied.load(),h_mode?model_id:"-",target,pedals);
+                         status,lever.gear,h_applied.load(),h_mode?model_id:"-",target,pedals,
+                         lever.event,start_target.load(),delivered[2]?2:delivered[3]?3:0);
     bool ok;
     if(clutch_report.writer.take(ok) && !ok)log("Road Trip Shift: cannot write clutch-check.txt");
 }
@@ -409,17 +428,22 @@ static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
 }
 
 static void SCSAPIFUNC power_input_activity(scs_u8_t active,scs_context_t) {
-    power_device_active=active!=0;delivered[0]=delivered[1]=-1;reset_controls();
+    power_device_active=active!=0;delivered[0]=delivered[1]=-1;
+    delivered[2]=delivered[3]=0;reset_controls();
 }
 static scs_result_t SCSAPIFUNC power_input_event(scs_input_event_t *event,scs_u32_t flags,scs_context_t) {
     if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation)power_input_activity(1,nullptr);
     // ATS polls until not_found. Release the old axis before raising the other.
     const auto state=current();
-    const int target[2]={state==Power?100:0,state==Clutch?clutch_target.load():0};
+    const int ignition=ignition_available && state==Clutch && h_applied?start_target.load():0;
+    const int target[4]={state==Power?100:0,state==Clutch?clutch_target.load():0,
+                         ignition==roadtrip::InGearStart::IgnitionOn,ignition==roadtrip::InGearStart::Starter};
     for(bool raise:{false,true}){
-        for(int i=0;i<2;++i){
+        for(int i=0;i<4;++i){
             if((target[i]>0)!=raise || delivered[i]==target[i])continue;
-            delivered[i]=target[i];event->input_index=i;event->value_float.value=target[i]/100.f;
+            delivered[i]=target[i];event->input_index=i;
+            if(i<2)event->value_float.value=target[i]/100.f;
+            else event->value_bool.value=target[i]!=0;
             return SCS_RESULT_ok;
         }
     }
@@ -431,17 +455,26 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_input_init(scs_u32_t version,
     if(!api->common.game_id || strcmp(api->common.game_id,"ats") || !api->register_device)return SCS_RESULT_unsupported;
     static const scs_input_device_input_t axes[]={
         {"aforward","Kickdown",SCS_VALUE_TYPE_float,0},
-        {"clutch","Clutch",SCS_VALUE_TYPE_float,0}
+        {"clutch","Clutch",SCS_VALUE_TYPE_float,0},
+        {"ignitionon","Ignition on",SCS_VALUE_TYPE_bool,0},
+        {"ignitionstrt","Starter",SCS_VALUE_TYPE_bool,0}
     };
     static const scs_input_device_t device={"road_trip_shift","Road Trip Shift",SCS_INPUT_DEVICE_TYPE_semantical,
-        2,axes,nullptr,power_input_activity,power_input_event};
+        4,axes,nullptr,power_input_activity,power_input_event};
     power_input_activity(0,nullptr);
     auto result=api->register_device(&device);
+    ignition_available=result==SCS_RESULT_ok;
+    if(!ignition_available){
+        // Keep the original axes available if this SDK rejects either button.
+        static const scs_input_device_t pedals_only={"road_trip_shift","Road Trip Shift",SCS_INPUT_DEVICE_TYPE_semantical,
+            2,axes,nullptr,power_input_activity,power_input_event};
+        result=api->register_device(&pedals_only);
+    }
     power_device_registered=result==SCS_RESULT_ok;
     return result;
 }
 extern "C" __declspec(dllexport) SCSAPI_VOID scs_input_shutdown() {
-    power_device_registered=false;power_input_activity(0,nullptr);
+    ignition_available=power_device_registered=false;power_input_activity(0,nullptr);
 }
 extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t version,const scs_telemetry_init_params_t *params) {
     if(!params || SCS_GET_MAJOR_VERSION(version)!=1)return SCS_RESULT_unsupported;
@@ -468,7 +501,8 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
         return SCS_RESULT_generic_error;
     const char *names[]={"truck.speed","truck.input.brake","truck.input.clutch","truck.effective.clutch",
                          "truck.engine.gear","truck.engine.rpm","truck.input.throttle",
-                         "truck.effective.throttle","truck.engine.enabled","truck.brake.parking"};
+                         "truck.effective.throttle","truck.engine.enabled","truck.brake.parking",
+                         "truck.electric.enabled"};
     for(unsigned i=0;i<sizeof(names)/sizeof(*names);i++){
         auto flags=SCS_TELEMETRY_CHANNEL_FLAG_each_frame|SCS_TELEMETRY_CHANNEL_FLAG_no_value;
         auto type=i==4?SCS_VALUE_TYPE_s32:i>=8?SCS_VALUE_TYPE_bool:SCS_VALUE_TYPE_float;

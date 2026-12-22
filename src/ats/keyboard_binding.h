@@ -36,6 +36,29 @@ inline unsigned keyboard_scan(const std::string &name) {
     // cannot reliably distinguish both physical Enter keys or NumLock modes.
     return 0;
 }
+// Only assist a verified split ignition binding. Other layouts keep their
+// native behavior. Never guess a default starter key or write controls.sii.
+inline KeyboardBinding parse_start_binding(const std::string &text){
+    auto mix=[&](const std::string &name)->std::string{
+        const auto prefix="mix "+name+" `";
+        const auto at=text.find(prefix);
+        if(at==std::string::npos || text.find(prefix,at+1)!=std::string::npos)return {};
+        const auto begin=at+prefix.size(),end=text.find_first_of("`\r\n",begin);
+        if(end==std::string::npos || text[end]!='`')return {};
+        return text.substr(begin,end-begin);
+    };
+    const auto engine=mix("engine");
+    const std::string prefix="long_press(keyboard.";
+    auto tail=engine.find('?');
+    if(engine.compare(0,prefix.size(),prefix) || tail==std::string::npos ||
+       engine.substr(tail)!="?0) | semantical.engine?0")return {};
+    const auto name=engine.substr(prefix.size(),tail-prefix.size());
+    const auto scan=keyboard_scan(name);
+    if(!scan || mix("engineelect")!="short_press(keyboard."+name+"?0) | semantical.engineelect?0" ||
+       mix("ignitionon")!="semantical.ignitionon?0" ||
+       mix("ignitionstrt")!="semantical.ignitionstrt?0")return {};
+    return {{scan},true};
+}
 inline KeyboardBinding parse_keyboard_binding(const std::string &text,const char *action="dforward") {
     const auto prefix=std::string("mix ")+action+" ";
     KeyboardBinding result;size_t cursor=0;bool found=false;

@@ -47,19 +47,65 @@ inline bool viper_t56(const scs_named_value_t *attrs){
 }
 
 struct HLever {
-    bool ready=false,engaged=false;
-    int gear=0;
-    void update(bool clutch,bool up,bool lower,bool neutral,bool stopped,int actual){
+    bool ready=false,engaged=false,trying=false,settle=false;
+    int gear=0,tap=0,retry=0;
+    uint64_t since=0,until=0;
+    const char *event=nullptr;
+
+    // In the full H simulation the lever must first leave the old gate.
+    // The engine.gear channel, not the last proposal, confirms each step.
+    int offer(int actual) const {return trying && actual && actual!=gear?0:gear;}
+    void update(uint64_t now,bool clutch,bool up,bool lower,bool neutral,
+                bool stopped,int actual,bool blocked){
+        event=nullptr;settle=false;
+        const bool known=actual>=-1 && actual<=6;
+        if(stopped || (!trying && actual!=0))retry=0;
+        if(trying){
+            if(actual==gear){
+                event="accepted";retry=0;trying=false;
+            }else if(clutch || now>=until || !known || (gear<0 && !stopped)){
+                // Do not complete an old request on a later clutch press.
+                // Let the same native path clear its mismatch signal once
+                // with the actual gear before returning to the user's layout.
+                gear=known?actual:0;trying=false;settle=known;event="miss";
+            }
+        }
         if(clutch && !engaged){
-            gear=actual>=-1 && actual<=6?actual:0;
+            gear=known?actual:0;
             engaged=true;
         }
-        bool edge=ready;
-        ready=!up && !lower && !neutral;
-        if(!clutch || !edge || int(up)+int(lower)+int(neutral)!=1)return;
-        if(neutral)gear=0;
-        else if(up && gear<6 && (gear!=0 || actual>=0 || stopped))++gear;
-        else if(lower && (gear>0 || (gear==0 && stopped)))--gear;
+        const int count=int(up)+int(lower)+int(neutral);
+        const bool edge=ready;
+        ready=!count;
+        if(blocked || count>1){tap=0;return;}
+        int step=0;
+        if(tap){
+            // Short Shift/Ctrl is committed on release, so a shortcut, chord
+            // or held key cannot shift. Alt may follow the key by one frame.
+            if(now-since<=450 && (!count || (tap>0?up:lower))){
+                if(count && !clutch)return;
+                if(count || !clutch)step=tap;
+            }
+            tap=0;
+        }
+        if(edge && count){
+            step=up?1:lower?-1:0;
+            if(!clutch && !neutral){
+                tap=step;since=now;return;
+            }
+        }else if(!step)return;
+        if(!clutch && (!known || (trying && !neutral)))return;
+        int from=clutch?gear:actual;
+        if(!from && retry && !stopped)from=retry;
+        if(step>0 && (from>=6 || (from==0 && actual<0 && !stopped)))return;
+        if(step<0 && (from<0 || (from==0 && !stopped)))return;
+        const int next=step?from+step:0;
+        retry=0;
+        engaged=true;gear=next;trying=false;
+        if(!clutch && next!=actual){
+            if(next>0 && from>0)retry=from;
+            trying=true;until=now+450;event="attempt";
+        }
     }
 };
 
@@ -91,6 +137,29 @@ inline bool resolve_h_site(uintptr_t base,uint32_t &out,uint32_t &accessor){
     out=check+0x4a;
     return true;
 }
+
+// The regular layout requires full clutch for a change. The simulator also
+// has a path for releasing load, matching shaft speeds and gear grinding.
+// Validate two reads of the same layout variable inside the same H handler.
+inline bool resolve_h_layout(uintptr_t base,uint32_t gate,uint32_t &call,uint32_t &reader){
+    call=reader=0;
+    NativeImage image;
+    InstructionPattern choice,other;
+    if(!image.load(base) ||
+       !choice.parse("C7 47 18 03 00 00 00 48 8D 0D ?? ?? ?? ?? 48 89 9C 24 E0 00 00 00 "
+                     "E8 ?? ?? ?? ?? 48 8B 4F 10 48 8B 89 38 10 00 00 83 F8 02 0F 85 ?? ?? ?? ?? "
+                     "E8 ?? ?? ?? ?? 83 7F 78 00 74 13") ||
+       !other.parse("48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 F8 02 7D 1A 48 8B CF "
+                    "E8 ?? ?? ?? ?? F3 0F 11 47 38 89 AF D0 00 00 00"))return false;
+    uint32_t first=0,second=0,a=0,b=0,r=0,s=0;
+    if(!find_unique(image,other,first) || !find_unique(image,choice,second) ||
+       first!=gate+0xf6 || second!=gate+0x2a6 ||
+       !relative_target(image,first,3,7,a,false) || !relative_target(image,second+7,3,7,b,false) ||
+       !relative_target(image,first+7,1,5,r,true) || !relative_target(image,second+22,1,5,s,true) ||
+       a!=b || r!=s)return false;
+    call=second+22;reader=r;
+    return true;
+}
 }
 
 // The SDK callback publishes a short-lived lever selection for one player.
@@ -98,20 +167,30 @@ inline bool resolve_h_site(uintptr_t base,uint32_t &out,uint32_t &accessor){
 static bool h_hook_ready=false,h_mode=false,t56=false;
 static roadtrip::HLever lever;
 static uintptr_t t56_actor=0;
-static std::atomic<bool> h_applied{};
+static std::atomic<bool> h_applied{},h_trying{};
+static std::atomic<uintptr_t> h_trial_box{};
 static std::atomic<const char*> h_reason{"waiting"};
 static std::atomic<uintptr_t> h_available{},h_owner{};
 static std::atomic<int> h_gear{};
 static std::atomic<ULONGLONG> h_until{};
 static void release_h(){
-    h_owner=0;h_until=0;h_applied=false;lever={};
+    h_owner=0;h_until=0;h_applied=false;h_trying=false;h_trial_box=0;lever={};
+}
+// No change to the profile variable. Only the exact box which has just
+// accepted a virtual lever proposal can enter the full H path for a tap.
+using LayoutReader=int(*)(void*);
+static LayoutReader h_layout_reader=nullptr;
+static int h_read_layout(void *setting,uintptr_t box){
+    if(box && h_trial_box==box && h_trying && power_device_active &&
+       GetTickCount64()<h_until.load())return 2;
+    return h_layout_reader(setting);
 }
 using AutoClutch=unsigned char(*)(void*);
 static AutoClutch h_accessor=nullptr;
 static uint64_t h_decide(void *box,int stock,AutoClutch original){
     const auto automatic=original(box);
     const auto unchanged=(uint64_t(uint32_t(stock))<<32)|automatic;
-    h_applied=false;
+    h_applied=false;h_trial_box=0;
     if(original!=h_accessor){
         h_available=0;h_reason="unknown-handler";return unchanged;
     }
@@ -130,6 +209,7 @@ static uint64_t h_decide(void *box,int stock,AutoClutch original){
             // The simulator will consume the actual SDK pedal and run its
             // own synchro and torque model. No force, RPM or gear writes.
             p[0xdc]=0;h_applied=true;
+            if(h_trying)h_trial_box=(uintptr_t)box;
             return uint64_t(uint32_t(gear))<<32;
         }
     }

@@ -55,7 +55,18 @@ static void test_h_adapter(unsigned char *code,HBench &b){
         b.box[0xdc]=1;
         return run(b.box,stock);
     };
-    assert(tick()==1);
+    // Call the layout reader through the same Win64 adapter as ATS.
+    h_layout_reader=[](void *v){return *static_cast<int*>(v);};
+    auto frame=code+96;
+    unsigned char test_layout[]={0x57,0x48,0x83,0xec,0x20,0x48,0x8b,0xfa,
+        0xe8,0,0,0,0,0x48,0x83,0xc4,0x20,0x5f,0xc3};
+    auto stub=h_layout_stub();assert(stub);
+    rel=int32_t(stub-(frame+13));memcpy(test_layout+9,&rel,4);
+    memcpy(frame,test_layout,sizeof test_layout);
+    int profile=1;
+    auto read=(int(*)(void*,void*))frame;
+    auto layout=[&]{return read(&profile,b.box);};
+    assert(tick()==1 && layout()==1);
     auto now=GetTickCount64();
     auto keys=[&](bool alt,bool up,bool lower,bool n=false){
         pressed_keys[VK_LMENU]=alt;pressed_keys[VK_LSHIFT]=up;pressed_keys[VK_LCONTROL]=lower;
@@ -64,8 +75,63 @@ static void test_h_adapter(unsigned char *code,HBench &b){
     speed_valid=true;speed=0;engine_gear=0;
     keys(false,false,false);
     keys(false,true,false);assert(tick()==1);
-    keys(false,false,false);keys(true,true,false);
-    assert(tick()==256 && b.box[0xdc]==0 && current()==Clutch);
+    wchar_t logdir[MAX_PATH],report[MAX_PATH];
+    assert(GetTempPathW(MAX_PATH,logdir) && GetTempFileNameW(logdir,L"rts",0,report));
+    assert(clutch_report.open(report,"stand"));
+    // Bare Shift must offer the next gear on key up, with no SDK pedal.
+    keys(false,false,false);
+    assert(tick()==256 && current()==Idle && layout()==2);
+    assert(profile==1 && read(&profile,b.player)==1);
+    assert(tick(3)==769 && layout()==1);
+    assert(tick()==256 && layout()==2);
+    h_until=0;assert(layout()==1 && tick()==1);
+    keys(false,false,false);assert(tick()==256 && layout()==2);
+    engine_gear=1;
+    keys(false,false,false);assert(tick()==256 && current()==Idle && layout()==1);
+    speed=9;
+    keys(false,true,false);keys(false,false,false);
+    assert(tick()==0 && current()==Idle && layout()==2); // unload into neutral before the next gate
+    keys(false,false,false);assert(tick()==0); // drivetrain still in the old gear
+    engine_gear=0;
+    now+=120;keys(false,false,false);assert(tick()==512 && current()==Idle);
+    now+=400;keys(false,false,false);
+    assert(tick()==0 && current()==Idle && layout()==2); // clear the native mismatch on N
+    keys(false,false,false);
+    assert(tick()==0 && current()==Idle && layout()==1); // no latched shift
+    clutch_report.close();
+    auto data=read_input_file(report);
+    for(auto marker:{"attempt H","accepted H","miss H","unload","matching"})
+        assert(data.find(marker)!=std::string::npos);
+    assert(DeleteFileW(report));
+    keys(true,false,false);assert(tick()==0 && current()==Clutch);
+    keys(true,true,false);assert(tick()==512); // explicit retry from the last engaged gear
+    engine_gear=2;
+    keys(true,false,false);keys(false,false,false);now+=900;keys(false,false,false);
+    assert(tick()==512 && current()==Idle);
+    for(auto shortcut:{VK_F8,VK_F10,VK_F11}){
+        keys(false,false,true);
+        pressed_keys[shortcut]=true;keys(false,false,true);
+        pressed_keys[shortcut]=false;keys(false,false,false);
+        assert(tick()==512 && current()==Idle);
+    }
+    keys(false,true,true);keys(false,true,false);keys(false,false,false);
+    assert(tick()==512); // no chord
+    keys(false,true,false);now+=800;keys(false,false,false);assert(tick()==512); // no long press
+    keys(false,false,true);keys(false,false,false);assert(tick()==0);
+    now+=520;keys(false,false,false);assert(tick()==512); // rejected neutral under load
+    keys(false,false,false,true);assert(tick()==0 && current()==Idle);
+    engine_gear=0;
+    keys(false,false,false);keys(false,false,true);keys(false,false,false);
+    assert(tick()==0 && current()==Idle); // no reverse while moving
+    speed=0;
+    keys(false,false,true);keys(false,false,false);
+    assert(tick()==-256 && current()==Idle);
+    keys(true,false,false);assert(tick()==0); // Alt cancels unconfirmed R
+    keys(false,false,false);reset_controls();assert(tick()==1);
+    keys(false,false,false);
+    puts("PASS: floating, neutral gate, retry after miss, timeout, under load, chords, long press and reverse");
+    keys(true,true,false);
+    assert(tick()==256 && b.box[0xdc]==0 && current()==Clutch && layout()==1);
     h_until=0;assert(tick()==1 && b.box[0xdc]==1);
     keys(true,true,false);assert(tick()==256);
     keys(false,false,false);assert(tick()==256 && current()==Clutch); // release begins fully depressed
@@ -93,6 +159,101 @@ static void test_h_adapter(unsigned char *code,HBench &b){
     assert(current()==Idle && tick()==1);
     clutch_key=VK_LMENU;keys(false,false,false);reset_controls();
     puts("PASS: H-only gear and clutch adapter, neutral/reverse, native controls, player guard and reset");
+}
+
+
+// R is an example of a profile using short press for electricity and
+// long press for the starter. Never infer this key for unknown profiles.
+static void test_in_gear_start(HBench &bench){
+    wchar_t logdir[MAX_PATH],report[MAX_PATH];
+    assert(GetTempPathW(MAX_PATH,logdir) && GetTempFileNameW(logdir,L"rts",0,report));
+    assert(clutch_report.open(report,"stand"));
+    std::string profile=
+        "mix engine `long_press(keyboard.r?0) | semantical.engine?0`\n"
+        "mix engineelect `short_press(keyboard.r?0) | semantical.engineelect?0`\n"
+        "mix ignitionon `semantical.ignitionon?0`\n"
+        "mix ignitionstrt `semantical.ignitionstrt?0`\n";
+    start_binding=roadtrip::parse_start_binding(profile);
+    assert(start_binding.valid && start_binding.scans.size()==1 && start_binding.scans[0]==0x13);
+    assert(!roadtrip::parse_start_binding("").valid);
+    assert(!roadtrip::parse_start_binding(profile+profile).valid);
+    for(auto marker:{"short_press","long_press","ignitionstrt?0","ignitionon?0","keyboard.r"}){
+        auto bad=profile;bad[bad.find(marker)]='X';
+        assert(!roadtrip::parse_start_binding(bad).valid);
+    }
+    const auto key=MapVirtualKeyExW(0x13,MAPVK_VSC_TO_VK_EX,GetKeyboardLayout(0));
+    assert(key && key<256);
+    int gear=1;
+    auto now=GetTickCount64();
+    auto tick=[&](unsigned dt,bool alt,bool r,int expected=0){
+        pressed_keys[VK_LMENU]=alt;pressed_keys[key]=r;
+        bench.poll();update_outputs(now+dt);
+        scs_input_event_t out{};
+        int seen=0;
+        while(power_input_event(&out,0,nullptr)==SCS_RESULT_ok){
+            if(out.input_index>=2 && out.value_bool.value){
+                assert(!seen);seen=out.input_index;
+            }
+        }
+        assert(seen==expected && delivered[0]==0);
+        if(expected)assert(delivered[1]==100 && h_gear==gear && engine_gear==gear);
+    };
+    auto prepare=[&](int electric){
+        now+=3000;
+        power_input_activity(1,nullptr);
+        speed_valid=true;speed=0;engine_gear=gear;engine_rpm=0;
+        pedals.running=0;pedals.electric=electric;
+        clutch_input=clutch_effective=100;
+        tick(0,false,false);tick(10,true,false);tick(200,true,true);
+    };
+    for(int g:{1,2,3,4,5,6,-1}){
+        gear=g;
+        prepare(0);
+        tick(420,true,true);tick(760,true,true,2);
+        pedals.electric=1;
+        tick(800,true,true);tick(1000,true,true,3);
+        tick(1100,true,true);tick(1800,true,true);tick(2200,true,true);
+        assert(!delivered[2] && !delivered[3]);
+        prepare(1);
+        tick(1000,true,true,3);
+        tick(1100,false,true);assert(!delivered[3]);
+        prepare(1);engine_rpm=900;tick(530,true,true); // stock start wins
+        engine_rpm=0;tick(1000,true,true);
+    }
+    clutch_report.close();
+    auto data=read_input_file(report);
+    assert(data.find("power-on H")!=std::string::npos && data.find("starter H")!=std::string::npos);
+    assert(DeleteFileW(report));
+    gear=1;
+    prepare(1);
+    tick(210,true,false);
+    clutch_effective=0;
+    tick(220,true,true);
+    clutch_effective=100;
+    tick(330,true,true);
+    tick(1000,true,true,3); // pedal telemetry catches up after Alt and R
+    for(int i=0;i<11;++i){
+        prepare(1);
+        switch(i){
+            case 0:clutch_input=-1;break;
+            case 1:clutch_effective=99;break;
+            case 2:speed=.1f;break;
+            case 3:speed_valid=false;break;
+            case 4:pedals.running=1;break;
+            case 5:engine_rpm=-1;break;
+            case 6:pedals.electric=-1;break;
+            case 7:engine_gear=0;break;
+            case 8:tick(400,true,false);break; // short R
+            case 9:tick(600,false,true);break; // cancel on Alt release
+            case 10:reset_controls();break;
+        }
+        tick(1000,true,true);
+    }
+    gear=0;prepare(1);tick(1000,true,true);
+    gear=1;prepare(1);vehicle("some.truck");tick(1000,true,true);
+    tick(1400,false,false);
+    vehicle();start_binding={};pedals={};clutch_input=clutch_effective=-1;
+    puts("PASS: verified ignition binding, native start wins, in-gear SDK pulses, cancellation, invalid and missing inputs");
 }
 
 // Reproduce the two starts in clutch-check.txt. The engine is running at
@@ -138,7 +299,46 @@ static void test_viper_start(HBench &bench,unsigned w){
         assert(ms>=600 && ms<=900 && pedal==0 && current()==Idle);
         now+=ms;
     }
-    for(int gear:{1,-1}){
+
+    // The .21 trace reached 4300 rpm at 0 km/h, 810 ms after Alt-up.
+    // Get to the working end of the pedal quickly without dumping it.
+    for(bool gas:{true,false})for(int dt:{8,16,33,50}){
+        setup(1,gas?1440.f:1030.f,0,gas);
+        assert(pedal==1);
+        int ms=0;
+        while(pedal && ms<1000){
+            float before=pedal;
+            ms+=dt;
+            update_outputs(now+ms);poll();
+            assert(pedal<=before && before-pedal<=.0065f*dt+.011f);
+            if(ms>=200 && ms<250)assert(pedal>=.12f && pedal<=.35f);
+            if(ms>=350 && ms<400)assert(pedal>0 && pedal<.18f);
+        }
+        assert(ms>=400 && ms<=650 && pedal==0 && current()==Idle);
+        now+=ms;
+    }
+    // A bare tap must not drop an unfinished release to zero, even if
+    // ATS is still reporting the old gear under load.
+    setup(1,1550,0);
+    update_outputs(now+50);poll();
+    pressed_keys[VK_LSHIFT]=true;update_outputs(now+100);poll();
+    pressed_keys[VK_LSHIFT]=false;update_outputs(now+150);poll();
+    assert(pedal>=.28f && pedal<=.38f);
+    update_outputs(now+200);poll();assert(pedal>=.23f && pedal<=.28f);
+    pressed_keys[VK_LMENU]=true;update_outputs(now+220);poll();assert(pedal==1 && lever.gear==1);
+    now+=300;
+    setup(1,1600,0);
+    for(int i=1;i<=6;++i){update_outputs(now+i*50);poll();}
+    float bite=pedal;
+    engine_rpm=960;
+    update_outputs(now+350);poll();
+    assert(pedal>bite && pedal<=bite+.08f);
+    engine_rpm=2100;speed=2;
+    for(int i=8;i<=16;++i){update_outputs(now+i*50);poll();}
+    assert(pedal==0);now+=900;
+    puts("PASS: responsive first gear, low RPM recovery and progressive bite at 8/16/33/50 ms");
+    {
+        constexpr int gear=-1;
         setup(gear,1020,0,false);
         assert(pedal==1);
         for(int i=1;i<=38;++i){
@@ -149,7 +349,7 @@ static void test_viper_start(HBench &bench,unsigned w){
         }
         assert(pedal==0);
         now+=1900;
-        setup(gear,gear==1?3495.f:1980.f,0);
+        setup(gear,1980.f,0);
         assert(pedal>.75f);
         for(int i=1;i<=6;++i){
             update_outputs(now+i*50);poll();
@@ -187,7 +387,7 @@ static void test_viper_start(HBench &bench,unsigned w){
     for(int i=1;i<=40;++i){
         float before=pedal;
         update_outputs(now+10+i*50);poll();
-        assert(pedal<=before && before-pedal<=.06f);
+        assert(pedal<=before && before-pedal<=.34f);
     }
     assert(pedal==0);
     // When the real lever still reports the old gear, a fast Shift + Alt-up

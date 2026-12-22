@@ -70,6 +70,15 @@ static unsigned char *h_stub(){
     if(p)memcpy(p,code,sizeof code);
     return p;
 }
+static unsigned char *h_layout_stub(){
+    // RCX is the stock setting, RDI is the H controller in this handler.
+    auto p=thunk_memory.take(15);if(!p)return nullptr;
+    const unsigned char code[]={0x48,0x8b,0xd7,0x48,0xb8};
+    memcpy(p,code,sizeof code);
+    const auto target=(uintptr_t)&h_read_layout;
+    memcpy(p+5,&target,sizeof target);p[13]=0xff;p[14]=0xe0;
+    return p;
+}
 static bool add_call(uint32_t rva,unsigned n,void *target) {
     if(!target || patch_count>=sizeof(patches)/sizeof(*patches) || n>sizeof(patches[0].old) || n<5)return false;
     Patch &p=patches[patch_count++];p.rva=rva;p.n=n;memcpy(p.old,(void*)(base+rva),n);
@@ -126,8 +135,10 @@ static bool install_hooks() {
     const bool gears_found=validate_sites(base);
     roadtrip::BrakeSites brake_sites;
     const bool brake_found=roadtrip::resolve_brake_sites(base,brake_sites);
-    uint32_t h_call=0,accessor=0;
-    const bool h_found=brake_found && roadtrip::resolve_h_site(base,h_call,accessor);
+    uint32_t h_call=0,accessor=0,layout_call=0,layout_reader=0;
+    const bool h_found=brake_found && roadtrip::resolve_h_site(base,h_call,accessor) &&
+        roadtrip::resolve_h_layout(base,h_call,layout_call,layout_reader);
+    h_layout_reader=h_found?reinterpret_cast<LayoutReader>(base+layout_reader):nullptr;
     h_accessor=h_found?reinterpret_cast<AutoClutch>(base+accessor):nullptr;
     if(!gears_found)log("Gearbox instruction patterns missing or ambiguous");
     if(!brake_found)log("BRAKE_BOOST UNAVAILABLE reason=missing_or_ambiguous_signature");
@@ -147,7 +158,7 @@ static bool install_hooks() {
         brake_game_root=base+brake_sites.game_root;
         if(!add_call(brake_sites.call,5,brake_reader_stub()))return false;
     }
-    const bool h_installed=h_found && add_call(h_call,6,h_stub());
+    if(h_found && (!add_call(h_call,6,h_stub()) || !add_call(layout_call,5,h_layout_stub())))return false;
     DWORD old;if(!VirtualProtect(thunks,thunk_memory.capacity,PAGE_EXECUTE_READ,&old))return false;
     FlushInstructionCache(GetCurrentProcess(),thunks,thunk_memory.capacity);
     HMODULE pinned=nullptr;
@@ -158,7 +169,7 @@ static bool install_hooks() {
         if(!write_code((void*)(base+p.rva),p.replacement,p.n)){bool restored=restore();log("PATCH FAILED; rollback=%d",restored);return false;}
     }
     prepared.keep=true;
-    brake_hook_ready=brake_found;h_hook_ready=h_installed;
+    brake_hook_ready=brake_found;h_hook_ready=h_found;
     log("Road Trip Shift: T56 H adapter %s",h_hook_ready?"ready":"unavailable");
     log("HOOKS READY: %u sites resolved by instruction patterns; no version or EXE hash restriction",patch_count);
     if(brake_hook_ready)log("BRAKE_BOOST READY");

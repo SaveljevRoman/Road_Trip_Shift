@@ -272,6 +272,8 @@ static void test_cruise() {
     raw.type=SCS_VALUE_TYPE_bool;
     raw.value_bool.value=1;sample("",0,&raw,(void*)8);
     raw.value_bool.value=0;sample("",0,&raw,(void*)9);
+    raw.value_bool.value=1;sample("",0,&raw,(void*)10);
+    assert(pedals.electric==1);
     auto now=GetTickCount64();
     for(auto offset:{150,500,1000,2000,3000})update_outputs(now+offset);
     wait_for("hold H 1 1 1 1 100 0 2 1500 7.2");
@@ -288,14 +290,16 @@ static void test_cruise() {
     size_t count=0;
     for(auto pos=report.find("down ");pos!=std::string::npos;pos=report.find("down ",pos+1))++count;
     assert(report.find("virtual")!=std::string::npos);
-    assert(report.find(" 100 62 13 1 0\n")!=std::string::npos);
+    assert(report.find(" 100 62 13 1 0 1 0 0\n")!=std::string::npos);
     assert(report.find("follow H")!=std::string::npos);
-    assert(report.find(" -1 -1 -1 -1 -1\n")!=std::string::npos);
+    assert(report.find(" -1 -1 -1 -1 -1 -1 0 0\n")!=std::string::npos);
     assert(count==6 && DeleteFileW(name));
     puts("PASS: live clutch file, automatic suppression, manual SDK/input/effective mismatch, release, last six attempts");
     kick_key=clutch_key=VK_LMENU;
     configure("hshifter");bench.prepare();
     test_h_adapter(page+3000,bench);
+    test_in_gear_start(bench);
+    bench.prepare();
     test_viper_start(bench,w);
     // inspect() consumed SDK events directly, outside the frame recorder.
     axis=delivered[0]/100;pedal=delivered[1]/100;
@@ -315,17 +319,29 @@ static void test_cruise() {
     puts("PASS: W + Alt, double W then Alt, brake, release, pause, expiry, full SDK axis, High Power, 3 cruise comparisons and restoration");
 }
 static scs_result_t SCSAPIFUNC verify_device(const scs_input_device_t *device){
-    assert(device->type==SCS_INPUT_DEVICE_TYPE_semantical && device->input_count==2);
+    assert(device->type==SCS_INPUT_DEVICE_TYPE_semantical && device->input_count==4);
+    assert(!strcmp(device->inputs[2].name,"ignitionon") && device->inputs[2].value_type==SCS_VALUE_TYPE_bool);
+    assert(!strcmp(device->inputs[3].name,"ignitionstrt") && device->inputs[3].value_type==SCS_VALUE_TYPE_bool);
     assert(!strcmp(device->inputs[1].name,"clutch") && device->inputs[1].value_type==SCS_VALUE_TYPE_float);
     assert(!strcmp(device->inputs[0].name,"aforward") && device->inputs[0].value_type==SCS_VALUE_TYPE_float);
     return SCS_RESULT_ok;
 }
+static scs_result_t SCSAPIFUNC accept_axes_only(const scs_input_device_t *device){
+    if(device->input_count==4)return SCS_RESULT_unsupported;
+    assert(device->input_count==2);
+    return SCS_RESULT_ok;
+}
 int wmain(int argc,wchar_t **argv) {
     scs_input_init_params_v100_t api{};
-    api.common.game_id="ats";api.register_device=verify_device;
+    api.common.game_id="ats";api.register_device=accept_axes_only;
     assert(scs_input_init(SCS_INPUT_VERSION_1_00,&api)==SCS_RESULT_ok);
+    assert(!ignition_available);
     scs_input_shutdown();
+    api.register_device=verify_device;
+    assert(scs_input_init(SCS_INPUT_VERSION_1_00,&api)==SCS_RESULT_ok);
+    assert(ignition_available);
     test_signature_resolution();test_cruise();
+    scs_input_shutdown();
     assert(argc==1 || argc==2);
     if(argc==2) {
         // Map PE sections as resources: no game code, imports or entrypoint run.
@@ -336,7 +352,13 @@ int wmain(int argc,wchar_t **argv) {
         assert(roadtrip::resolve_h_site(mapped,gate,accessor) && gate && accessor);
         assert(!memcmp((void*)(mapped+gate),"\xff\x90\x88\x00\x00\x00",6));
         assert(!memcmp((void*)(mapped+accessor),"\x0f\xb6\x81\xdc\x00\x00\x00\xc3",8));
-        printf("PASS: unique H clutch decision verified against ATS image at %x\n",gate);
+        uint32_t selector=0,layout_reader=0;
+        assert(roadtrip::resolve_h_layout(mapped,gate,selector,layout_reader));
+        assert(selector && layout_reader && *(unsigned char*)(mapped+selector)==0xe8);
+        assert(!roadtrip::resolve_h_layout(mapped,gate+1,selector,layout_reader));
+        assert(roadtrip::resolve_h_layout(mapped,gate,selector,layout_reader));
+        printf("PASS: unique H clutch decision %x, native H simulation %x and matching reader %x\n",
+               gate,selector,layout_reader);
         roadtrip::BrakeSites brake_sites;assert(roadtrip::resolve_brake_sites(mapped,brake_sites));
         roadtrip::HudSites hud;assert(roadtrip::resolve_hud_sites(mapped,hud));
         std::puts("PASS: native HUD keyed show/expiry and live root signatures validated against the installed ATS image (not executed).");

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <algorithm>
 
 namespace roadtrip {
 constexpr float economy_mode=10.f,high_power=1.6667f;
@@ -52,13 +53,39 @@ struct ClutchRelease {
             gear=selected;start=last=now;
             launch=(gear==1 || gear==-1) && speed_mps>=0 && speed_mps<5;
         }
-        if(gear!=selected || now<last || now-last>=250 || now-start>=3000){
+        // A bare lever tap during return travel must not drop the pedal.
+        // Keep the original curve until completion, re-press or a reset.
+        if(now<last || now-last>=250 || now-start>=3000){
             *this={};return 0;
+        }
+        // On the Viper the first-gear launch in .21 was still stationary at
+        // 49% pedal, then began moving at 11%. Spend time near the bite.
+        const auto elapsed=now-start;
+        if(launch && gear==1){
+            if(actual!=1 && elapsed<180){
+                last=now;
+                return 100;
+            }
+            float ms=float(now-last);
+            last=now;
+            if(progress<1){
+                progress+=ms/180.f;
+                if(progress<=1)return int(100.5f-72.f*ease(progress));
+                ms=(progress-1)*180.f;
+                progress=1;
+            }
+            // Only unload the engine briefly if it bogs with the gas held.
+            if(gas && rpm>0 && rpm<1200 && elapsed<700 && speed_mps<4)
+                progress=std::max(1.f,progress-ms/300.f);
+            else progress+=ms/(rpm>=3000 || speed_mps>=5?295.f:365.f);
+            if(progress>=2){*this={};return 0;}
+            const int axis=int(.5f+28.f*(1.f-ease(progress-1.f)));
+            if(!axis)*this={};
+            return axis;
         }
         // Gear telemetry can lag the lever by a few frames. Keep the pedal
         // down briefly while the new gear settles, even if W is released.
         constexpr uint64_t travel=140;
-        const auto elapsed=now-start;
         if(elapsed<travel){
             last=now;
             return int(100.5f-10.f*ease(float(elapsed)/travel));
@@ -90,7 +117,38 @@ struct ClutchRelease {
     }
 };
 
+// A deliberate long press with a stopped engine, confirmed gear and
+// fully open clutch. Never use the engine toggle or change the lever.
+struct InGearStart {
+    bool ready=false,power_sent=false;
+    int gear=0;
+    uint64_t since=0;
+    enum Signal {None=0,IgnitionOn=2,Starter=3};
+    Signal update(uint64_t now,bool key,int selected,bool valid,bool fully_open,int electric){
+        if(!key){*this={};ready=true;return None;}
+        if(ready){ready=false;since=now;gear=selected;}
+        if(!valid || !gear || gear!=selected || electric<0 || now-since>1400){
+            gear=0;return None;
+        }
+        // Allow a few frames for SDK input and effective clutch to agree.
+        if(!fully_open){
+            if(now-since>=180)gear=0;
+            return None;
+        }
+        // Give the original action priority. Each dedicated SDK input is
+        // pulsed once and the starter requires actual electrical power.
+        if(!electric && !power_sent && now-since>=550){
+            power_sent=true;return IgnitionOn;
+        }
+        if(electric && now-since>=750){
+            gear=0;return Starter;
+        }
+        return None;
+    }
+};
+
 struct Controls {
+    InGearStart ignition;
     DoubleBrake brake;
     ClutchRelease release;
     bool armed=false,clutch_armed=false;

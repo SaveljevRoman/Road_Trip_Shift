@@ -43,7 +43,7 @@ static void init_input_paths(const wchar_t *ini) {
         }
         LocalFree(argv);
     }
-    keyboard_binding={};brake_binding={};reload_bindings=true;last_binding_check=0;
+    keyboard_binding={};brake_binding={};start_binding={};reload_bindings=true;last_binding_check=0;
 }
 // Worker thread: file I/O and parsing only.
 // Results are consumed by the game thread.
@@ -62,6 +62,7 @@ static roadtrip::BindingLoad load_keyboard_binding(roadtrip::BindingSource &sour
     roadtrip::BindingLoad result;
     result.binding=roadtrip::parse_keyboard_binding(text);
     result.brake_binding=roadtrip::parse_keyboard_binding(text,"dbackward");
+    result.start_binding=roadtrip::parse_start_binding(text);
     result.file_read=!text.empty();
     return result;
 }

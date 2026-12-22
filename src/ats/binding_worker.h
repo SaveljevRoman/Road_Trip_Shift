@@ -12,7 +12,7 @@ struct BindingSource {
     std::wstring game_home,controls_override;
     ProfileLog profile_log;
 };
-struct BindingLoad {KeyboardBinding binding;bool file_read=false;KeyboardBinding brake_binding;};
+struct BindingLoad {KeyboardBinding binding;bool file_read=false;KeyboardBinding brake_binding,start_binding;};
 
 // Reads game.log.txt/controls.sii on its own thread. File I/O can stall for
 // milliseconds (OS cache, scanners, the game's own disk work); frame callbacks
