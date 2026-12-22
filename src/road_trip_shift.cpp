@@ -16,7 +16,7 @@
 #include "clutch_report.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.4.20 experimental";
+static constexpr auto VERSION="0.4.21 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -349,8 +349,8 @@ static void update_outputs(ULONGLONG now) {
             h_gear=lever.gear;h_until=now+250;h_owner=actor;
         }
     }
-    if(!eligible)controls.launch={};
-    const int target=eligible?controls.launch.update(now,clutch,gas || pedals.throttle>0,
+    if(!eligible)controls.release={};
+    const int target=eligible?controls.release.update(now,clutch,gas || pedals.throttle>0,
         lever.gear,engine_gear,speed_valid?std::fabs(speed):-1.f,pedals.running==0?0.f:engine_rpm):0;
     clutch_target=target;
     power_axis_until=(power || target)?now+250:0;
@@ -358,7 +358,7 @@ static void update_outputs(ULONGLONG now) {
     const char *status=!h_mode?"other-mode":!t56?"vehicle-or-ratios":!h_hook_ready?"no-hook":
         !candidate?"key-or-device":!actor?"no-player":t56_actor!=actor?"vehicle-changed":
         !eligible?h_reason.load():!controls.clutch_armed?"release-key":
-        target && !clutch?"launch":lever.engaged?"virtual":"ready";
+        target && !clutch?(controls.release.launch?"launch":"release"):lever.engaged?"virtual":"ready";
     clutch_report.sample(now,clutch_down,shifter_label,power_device_registered && power_device_active,
                          controls.clutch_armed,clutch,delivered[1],clutch_input,clutch_effective,
                          engine_gear,engine_rpm,speed_valid?std::fabs(speed)*3.6f:-1.f,

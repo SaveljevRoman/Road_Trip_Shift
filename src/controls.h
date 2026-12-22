@@ -30,14 +30,15 @@ struct DoubleBrake {
     }
 };
 
-// Shape only the falling edge of a keyboard clutch for low-speed starts.
-// The Viper's H input maps a 90% axis value to full disengagement.
-// Never synthesize throttle, restart the engine or select another gear.
-struct LaunchClutch {
-    bool held=false,finishing=false;
+// The H gearbox maps the first 10% of return travel to a fully open
+// clutch. Ease through that free travel, then progressively transmit torque.
+// Only the pedal signal changes. A new press always cancels the release.
+struct ClutchRelease {
+    bool held=false,launch=false;
     int gear=0;
-    float percent=0;
+    float progress=0;
     uint64_t start=0,last=0;
+    static float ease(float t){return t*t*(3.f-2.f*t);}
 
     int update(uint64_t now,bool pressed,bool gas,int selected,int actual,
                float speed_mps,float rpm){
@@ -45,32 +46,53 @@ struct LaunchClutch {
             *this={};held=true;return 100;
         }
         if(!held && !gear)return 0;
-        if((selected!=1 && selected!=-1) || actual!=selected || !(rpm>0) || !(speed_mps>=0)){
-            *this={};return 0;
-        }
         if(held){
             held=false;
-            if(!gas || speed_mps>=5)return 0;
-            gear=selected;start=last=now;percent=90;
+            if(!selected || rpm==0)return 0;
+            gear=selected;start=last=now;
+            launch=(gear==1 || gear==-1) && speed_mps>=0 && speed_mps<5;
         }
         if(gear!=selected || now<last || now-last>=250 || now-start>=3000){
             *this={};return 0;
         }
-        const float dt=float(now-last)*.001f;
+        // Gear telemetry can lag the lever by a few frames. Keep the pedal
+        // down briefly while the new gear settles, even if W is released.
+        constexpr uint64_t travel=140;
+        const auto elapsed=now-start;
+        if(elapsed<travel){
+            last=now;
+            return int(100.5f-10.f*ease(float(elapsed)/travel));
+        }
+        const float ms=float(now-(last<start+travel?start+travel:last));
         last=now;
-        if(!gas || speed_mps>=5 || now-start>=2350)finishing=true;
-        if(finishing)percent-=180.f*dt;
-        else if(rpm<1200)percent+=40.f*dt;
-        else percent-=(rpm<1700?8.f:rpm<3000?16.f:27.f)*dt;
-        if(percent>90)percent=90;
-        if(percent<.5f){*this={};return 0;}
-        return int(percent+.5f);
+        if(elapsed<260 && actual!=gear && progress==0)return 90;
+
+        // Once rolling, finish from the current position. Never restart
+        // the curve when crossing the threshold or lifting off the gas.
+        if(speed_mps>=5 || elapsed>=2050)launch=false;
+        if(launch && gas && rpm>0 && rpm<1200){
+            // Ease back towards the bite point if the engine bogs down.
+            if(progress>.10f){
+                progress-=ms/2400.f;
+                if(progress<.10f)progress=.10f;
+            }else{
+                progress+=ms/1550.f;
+                if(progress>.10f)progress=.10f;
+            }
+        }else{
+            const float duration=!launch?640.f:gas && rpm>=3000?1250.f:1550.f;
+            progress+=ms/duration;
+        }
+        if(progress>=1.f){*this={};return 0;}
+        const int axis=int(.5f+90.f*(1.f-ease(progress)));
+        if(axis==0)*this={};
+        return axis;
     }
 };
 
 struct Controls {
     DoubleBrake brake;
-    LaunchClutch launch;
+    ClutchRelease release;
     bool armed=false,clutch_armed=false;
     bool clutch(bool manual,bool held,bool valid){
         if(!manual || !valid){clutch_armed=false;return false;}
