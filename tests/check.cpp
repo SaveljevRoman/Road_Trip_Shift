@@ -13,7 +13,12 @@ namespace roadtrip {
 struct TestHud : NativeHud {
     unsigned messages=0;
     uintptr_t manager() const {return 1;}
-    bool show(uintptr_t,const char*){++messages;return true;}
+    char last[256]{};
+    bool show(uintptr_t,const char *text){
+        ++messages;
+        lstrcpynA(last,text,sizeof last);
+        return true;
+    }
     void expire(uintptr_t){}
 };
 }
@@ -60,6 +65,7 @@ static void test_cruise() {
     const unsigned w=MapVirtualKeyExW(0x11,MAPVK_VSC_TO_VK_EX,layout);
     assert(w && w<256);
     int axis=-1,pedal=-1;
+    Shifter expected=Shifter::Unknown;
     auto frame=[&](bool gas,bool alt,bool expect,bool stop=false,bool clutch=false) {
         pressed_keys[w]=gas;pressed_keys[VK_LMENU]=alt;
         frame_start(0,nullptr,nullptr);
@@ -67,7 +73,14 @@ static void test_cruise() {
         unsigned before=hud.messages;
         bool program_change=selected_valid && ::selected!=selected;
         frame_end(0,nullptr,nullptr);
-        assert(hud.messages==before+unsigned(program_change || pressed_keys[VK_F8]));
+        const bool switching=expected!=Shifter::Unknown;
+        assert(hud.messages==before+unsigned(program_change || pressed_keys[VK_F8] || switching));
+        if(switching){
+            const auto text=expected==Shifter::Manual?"<color value=FFBA50FF>КПП: Механика</color>":
+                                                      "<color value=60AAFFFF>КПП: Автомат</color>";
+            assert(!strcmp(hud.last,text) && hide_at>GetTickCount64());
+            expected=Shifter::Unknown;
+        }
         scs_input_event_t event{};
         unsigned count=0;
         while(power_input_event(&event,0,nullptr)==SCS_RESULT_ok){
@@ -117,7 +130,18 @@ static void test_cruise() {
         configuration(SCS_TELEMETRY_EVENT_configuration,&cfg,nullptr);
         assert(current()==Idle);
     };
+    // A held Caps key alone cannot tell us whether the game accepted the change.
+    pressed_keys[VK_CAPITAL]=true;frame(false,false,false);
+    pressed_keys[VK_CAPITAL]=false;frame(false,false,false);
     selected=roadtrip::economy_mode;
+    configure("manual");expected=Shifter::Manual;frame(false,false,false);
+    configure("manual");frame(false,false,false);
+    configure("hshifter");frame(false,false,false);
+    configure("arcade");expected=Shifter::Automatic;frame(false,false,false);
+    configure("automatic");frame(false,false,false);
+    configure("unknown");frame(false,false,false);
+    configure("manual");frame(false,false,false);
+    puts("PASS: confirmed automatic/manual changes, color, priority over program, no guessed/duplicate notices");
     clutch_key='V';
     for(auto type:{"manual","hshifter"}){
         configure(type);
@@ -140,10 +164,11 @@ static void test_cruise() {
         power_input_activity(1,nullptr);frame(false,false,false);
         pressed_keys['V']=false;frame(false,false,false);
         pressed_keys['V']=true;frame(false,false,false,false,true);
-        configure("automatic");frame(false,false,false);
-        configure(type);frame(false,false,false); // still held
+        configure("automatic");expected=Shifter::Automatic;frame(false,false,false);
+        configure(type);expected=Shifter::Manual;frame(false,false,false); // still held
         pressed_keys['V']=false;frame(false,false,false);
     }
+    expected=Shifter::Automatic;
     for(auto type:{"automatic","arcade","unknown"}){
         configure(type);frame(false,false,false);
         const bool power=strcmp(type,"unknown")!=0;
@@ -163,6 +188,37 @@ static void test_cruise() {
     assert(power_input_event(&out,0,nullptr)==SCS_RESULT_ok && out.input_index==0 && out.value_float.value==1);
     assert(power_input_event(&out,0,nullptr)==SCS_RESULT_not_found);
     pressed_keys[w]=pressed_keys[VK_LMENU]=pressed_keys['V']=false;
+    // Model A1 -> 1 while the SDK continues reporting automatic, then
+    // real changes in shifter.type. The probe must never force an axis.
+    kick_key=0;clutch_key=VK_LMENU;
+    auto inspect=[&](const char *type,bool alt,int input,int effective,const char *label){
+        configure(type);
+        pressed_keys[VK_LMENU]=false;
+        update_outputs(GetTickCount64());
+        pressed_keys[VK_LMENU]=alt;
+        update_outputs(GetTickCount64());
+        scs_input_event_t event{};
+        while(power_input_event(&event,0,nullptr)==SCS_RESULT_ok){}
+        frame_start(0,nullptr,nullptr);
+        for(int i=2;i<=3;i++){
+            int v=i==2?input:effective;
+            scs_value_t raw{};raw.type=SCS_VALUE_TYPE_float;raw.value_float.value=v/100.f;
+            sample("",0,v<0?nullptr:&raw,(void*)(intptr_t)i);
+        }
+        check_until=31000;check_next=0;
+        auto state=current();
+        check_clutch(1000);
+        assert(!strcmp(hud.last,label) && current()==state);
+        unsigned count=hud.messages;
+        check_clutch(1001);check_clutch(31000);
+        assert(!check_until && count==hud.messages);
+    };
+    inspect("automatic",true,0,100,"Авто  Кл 1  Запр 0  SDK 0  Вход 0%  Факт 100%");
+    inspect("manual",true,100,0,"Секв  Кл 1  Запр 1  SDK 1  Вход 100%  Факт 0%");
+    inspect("manual",true,0,0,"Секв  Кл 1  Запр 1  SDK 1  Вход 0%  Факт 0%");
+    inspect("hshifter",true,100,100,"H  Кл 1  Запр 1  SDK 1  Вход 100%  Факт 100%");
+    inspect("manual",false,-1,-1,"Секв  Кл 0  Запр 0  SDK 0  Вход ?  Факт ?");
+    puts("PASS: separate clutch key, request, SDK event, input, effective and missing values; timeout");
     clutch_key=0;
     puts("PASS: clutch press/hold/release, shifter transitions, pause, focus, disconnect, simultaneous inputs and axis order");
     assert(restore());
@@ -245,6 +301,33 @@ int wmain(int argc,wchar_t **argv) {
     menu=Menu::Home;tap('3');tap(VK_DELETE);load_settings();assert(!clutch_key && kick_key==VK_LMENU);
     puts("PASS: clutch assignment, conflicts, cancel, change, clear and persistence");
     assert(brake_tenths==20);
+    auto parked_frame=[](bool ctrl,bool f8){
+        pressed_keys[VK_CONTROL]=pressed_keys[VK_LCONTROL]=ctrl;
+        pressed_keys[VK_F8]=f8;
+        frame_start(0,nullptr,nullptr);
+        speed_valid=true;speed=0;
+        frame_end(0,nullptr,nullptr);
+    };
+    for(char section:{'0','1','2','3'}){
+        parked_frame(false,false);
+        parked_frame(true,true);parked_frame(true,true);
+        assert(menu==Menu::Home && shown);
+        parked_frame(false,false);
+        if(section!='0')tap(section);
+        if(section=='2'){tap(VK_RIGHT);assert(draft_brake==21);}
+        assert(menu==(section=='0'?Menu::Home:section=='1'?Menu::Kickdown:section=='2'?Menu::Brake:Menu::Clutch));
+        parked_frame(true,false);parked_frame(true,true);parked_frame(true,true);
+        assert(menu==Menu::Closed && !shown && enabled && current()==Idle);
+        assert(brake_tenths==20 && kick_key==VK_LMENU && !clutch_key);
+    }
+    parked_frame(false,false);
+    // Keep Ctrl held between taps.
+    parked_frame(true,true);parked_frame(true,false);parked_frame(true,true);
+    assert(menu==Menu::Closed && !shown);
+    parked_frame(false,false);
+    menu=Menu::Home;waiting=false;tap('4');assert(menu==Menu::Closed && check_until>GetTickCount64());
+    menu=Menu::Home;tap('4');assert(menu==Menu::Closed && !check_until);
+    puts("PASS: Ctrl+F8 closes every page, discards draft, ignores held F8 and allows held Ctrl");
     menu=Menu::Home;tap('2');
     assert(menu==Menu::Brake && settings_text("").find("2.0")!=std::string::npos);
     tap(VK_LEFT);assert(draft_brake==19 && brake_tenths==20);

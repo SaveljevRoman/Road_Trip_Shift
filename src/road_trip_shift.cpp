@@ -15,7 +15,7 @@
 #include "controls.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.4.14 experimental";
+static constexpr auto VERSION="0.4.17 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -29,6 +29,8 @@ static void log(const char *fmt,...) {
 enum Request : unsigned char {Idle,Power,Clutch};
 enum class Shifter {Unknown,Automatic,Manual};
 static Shifter shifter=Shifter::Unknown;
+static const char *shifter_label="?";
+static Shifter last_shifter=Shifter::Unknown;
 static std::atomic<Request> request{Idle};
 static std::atomic<bool> power_device_active{};
 static std::atomic<ULONGLONG> power_axis_until{};
@@ -50,6 +52,9 @@ enum class Menu {Closed,Home,Kickdown,Brake,Clutch};
 static Menu menu=Menu::Closed;
 static int draft_brake=default_brake;
 static int delivered[2]={-1,-1};
+// Temporary on-screen check. No file, no history, no control output.
+static ULONGLONG check_until,check_next;
+static int clutch_input=-1,clutch_effective=-1;
 static roadtrip::Controls controls;
 static float speed,brake,selected;
 static bool speed_valid,brake_sample,selected_valid;
@@ -65,6 +70,23 @@ static bool show(const char *message,bool persistent=false) {
     shown=manager;
     hide_at=persistent?0:GetTickCount64()+2200;
     return true;
+}
+static void check_clutch(ULONGLONG now) {
+    if(!check_until)return;
+    if(now>=check_until){check_until=0;return;}
+    if(now<check_next)return;
+    check_next=now+250;
+    auto percent=[](int v){return v<0?std::string("?"):std::to_string(v)+"%";};
+    char text[256];
+    snprintf(text,sizeof text,"%s  Кл %d  Запр %d  SDK %s  Вход %s  Факт %s",
+             shifter_label,int(down(clutch_key)),int(current()==Clutch),
+             delivered[1]<0?"?":delivered[1]?"1":"0",
+             percent(clutch_input).c_str(),percent(clutch_effective).c_str());
+    show(text);
+}
+static void show_shifter() {
+    if(shifter==Shifter::Automatic)show("<color value=60AAFFFF>КПП: Автомат</color>");
+    if(shifter==Shifter::Manual)show("<color value=FFBA50FF>КПП: Механика</color>");
 }
 static void show_program() {
     if(!selected_valid)return;
@@ -149,7 +171,8 @@ static std::string settings_text(const char *hint) {
     const auto prefix=menu==Menu::Home?"1 Кикдаун [":"Кикдаун [";
     const auto middle=menu==Menu::Home?"]   2 Тормоз [":"]   Тормоз [";
     const auto last=menu==Menu::Home?"  3 Сцепление [":"  Сцепление [";
-    return prefix+key+middle+intensity+"]"+state+last+clutch+"]  "+hint;
+    return prefix+key+middle+intensity+"]"+state+last+clutch+"]  "+
+           (menu==Menu::Home?"4 Тест":hint);
 }
 static void show_settings(const char *hint) {
     if(!show(settings_text(hint).c_str(),menu!=Menu::Closed)){
@@ -170,6 +193,13 @@ static const char *capture() {
     waiting=true;
     if(candidate==VK_ESCAPE){menu=Menu::Closed;return "Отмена";}
     if(menu==Menu::Home){
+        if(candidate=='4'){
+            menu=Menu::Closed;
+            if(check_until>GetTickCount64()){check_until=0;return "Тест выключен";}
+            if(!enabled)return "Сначала включите плагин";
+            check_next=0;check_until=GetTickCount64()+30000;
+            return "Тест сцепления 30 с";
+        }
         if(candidate=='1')menu=Menu::Kickdown;
         else if(candidate=='3')menu=Menu::Clutch;
         else if(candidate=='2'){draft_brake=brake_tenths.load();menu=Menu::Brake;}
@@ -216,14 +246,15 @@ static void SCSAPIFUNC configuration(scs_event_t,const void *info,scs_context_t)
     auto cfg=static_cast<const scs_telemetry_configuration_t*>(info);
     if(!cfg || !cfg->id)return;
     if(!strcmp(cfg->id,SCS_TELEMETRY_CONFIG_controls)){
-        shifter=Shifter::Unknown;
+        shifter=Shifter::Unknown;shifter_label="?";
         for(auto a=cfg->attributes;a && a->name;++a){
             if(strcmp(a->name,SCS_TELEMETRY_CONFIG_ATTRIBUTE_shifter_type) || a->value.type!=SCS_VALUE_TYPE_string)continue;
             const char *type=a->value.value_string.value;
-            if(type && (!strcmp(type,SCS_SHIFTER_TYPE_automatic) || !strcmp(type,SCS_SHIFTER_TYPE_arcade)))
-                shifter=Shifter::Automatic;
-            else if(type && (!strcmp(type,SCS_SHIFTER_TYPE_manual) || !strcmp(type,SCS_SHIFTER_TYPE_hshifter)))
-                shifter=Shifter::Manual;
+            if(type && (!strcmp(type,SCS_SHIFTER_TYPE_automatic) || !strcmp(type,SCS_SHIFTER_TYPE_arcade))){
+                shifter=Shifter::Automatic;shifter_label="Авто";
+            }else if(type && (!strcmp(type,SCS_SHIFTER_TYPE_manual) || !strcmp(type,SCS_SHIFTER_TYPE_hshifter))){
+                shifter=Shifter::Manual;shifter_label=!strcmp(type,SCS_SHIFTER_TYPE_manual)?"Секв":"H";
+            }
             break;
         }
     }else if(strcmp(cfg->id,"truck") && strcmp(cfg->id,"car"))return;
@@ -236,7 +267,7 @@ static void SCSAPIFUNC activity(scs_event_t event,const void*,scs_context_t) {
 static void SCSAPIFUNC frame_start(scs_event_t,const void *info,scs_context_t) {
     auto start=static_cast<const scs_telemetry_frame_start_t*>(info);
     if(start && (start->flags&SCS_TELEMETRY_FRAME_START_FLAG_timer_restart))leave_drive();
-    speed_valid=brake_sample=false;
+    speed_valid=brake_sample=false;clutch_input=clutch_effective=-1;
 }
 static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_context_t context) {
     if(!v || v->type!=SCS_VALUE_TYPE_float || !std::isfinite(v->value_float.value))return;
@@ -244,6 +275,10 @@ static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_co
     switch((intptr_t)context){
         case 0:speed=value;speed_valid=true;break;
         case 1:brake=value;brake_sample=value>=0 && value<=1;break;
+        case 2:case 3:
+            if(value>=0 && value<=1)
+                ((intptr_t)context==2?clutch_input:clutch_effective)=int(value*100+0.5f);
+            break;
     }
 }
 static void update_outputs(ULONGLONG now) {
@@ -268,25 +303,30 @@ static void update_outputs(ULONGLONG now) {
 static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
     DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
     foreground=pid==GetCurrentProcessId();
+    // Compare the final SDK state for this frame, never infer it from key timing.
+    const bool switched=last_shifter!=Shifter::Unknown && shifter!=Shifter::Unknown && last_shifter!=shifter;
+    last_shifter=shifter;
     if(paused || !foreground){leave_drive();reload_bindings=true;return;}
     const auto now=GetTickCount64();
     refresh_keys(now);
     if(hide_at && now>=hide_at)hide();
     const bool parked=speed_valid && std::fabs(speed)<0.01f;
+    const bool ctrl=down(VK_CONTROL);
+    // Poll F8 while editing too, so release re-arms it before the next press.
+    const bool toggle_menu=edit_key.press(ctrl,down(VK_F8));
     if(menu!=Menu::Closed){
-        if(!parked || shown!=hud.manager())leave_drive();
+        if(toggle_menu || !parked || shown!=hud.manager())leave_drive();
         else if(auto hint=capture())show_settings(hint);
         return;
     }
-    const bool ctrl=down(VK_CONTROL);
     if(toggle_key.press(ctrl,down(VK_F10))){
         enabled=!enabled;reset_controls();show(enabled?"Road Trip Shift ON":"Road Trip Shift OFF");
     }
     if(reload_key.press(ctrl,down(VK_F11))){load_settings();reload_bindings=true;show_settings("INI");}
-    if(edit_key.press(ctrl,down(VK_F8))){
+    if(toggle_menu){
         if(parked){
             reset_controls();menu=Menu::Home;waiting=true;
-            show_settings("Esc");return;
+            show_settings("Ctrl+F8 / Esc");return;
         }
         show_settings("Изменить на стоянке");
     }
@@ -295,9 +335,11 @@ static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
         const auto value=original_reader(adaptive_var);
         bool changed=selected_valid && std::fabs(selected-value)>0.00001f;
         selected=value;selected_valid=std::isfinite(value);
-        if(changed)show_program();
+        if(changed && !switched)show_program();
     }
+    if(switched)show_shifter();
     update_outputs(now);
+    check_clutch(now);
 }
 
 static void SCSAPIFUNC power_input_activity(scs_u8_t active,scs_context_t) {
@@ -348,7 +390,7 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
     folder+=L"road_trip_shift";CreateDirectoryW(folder.c_str(),nullptr);
     ini=folder+L"\\road_trip_shift.ini";
     enabled=GetPrivateProfileIntW(L"plugin",L"enabled",1,ini.c_str())!=0;
-    paused=true;shifter=Shifter::Unknown;selected_valid=false;
+    paused=true;last_shifter=shifter=Shifter::Unknown;selected_valid=false;shifter_label="?";check_until=0;
     load_settings();init_input_paths(ini.c_str());
     auto subscribe=[&](scs_event_t e,scs_telemetry_event_callback_t fn){
         return api->register_for_event(e,fn,nullptr)==SCS_RESULT_ok;
@@ -357,8 +399,8 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
        !subscribe(SCS_TELEMETRY_EVENT_started,activity) || !subscribe(SCS_TELEMETRY_EVENT_paused,activity) ||
        !subscribe(SCS_TELEMETRY_EVENT_frame_start,frame_start) || !subscribe(SCS_TELEMETRY_EVENT_frame_end,frame_end))
         return SCS_RESULT_generic_error;
-    const char *names[]={"truck.speed","truck.input.brake"};
-    for(int i=0;i<2;i++){
+    const char *names[]={"truck.speed","truck.input.brake","truck.input.clutch","truck.effective.clutch"};
+    for(int i=0;i<4;i++){
         auto flags=SCS_TELEMETRY_CHANNEL_FLAG_each_frame|SCS_TELEMETRY_CHANNEL_FLAG_no_value;
         if(api->register_for_channel(names[i],SCS_U32_NIL,SCS_VALUE_TYPE_float,flags,sample,(void*)(intptr_t)i)!=SCS_RESULT_ok)
             log("Unavailable: %s",names[i]);
