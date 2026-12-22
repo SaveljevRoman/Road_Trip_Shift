@@ -224,6 +224,46 @@ static void test_in_gear_start(HBench &bench){
     auto data=read_input_file(report);
     assert(data.find("power-on H")!=std::string::npos && data.find("starter H")!=std::string::npos);
     assert(DeleteFileW(report));
+    // In .22 both requests were visible at frame end, but neither made it
+    // through SDK polling. Reproduce several telemetry ticks between polls.
+    assert(GetTempFileNameW(logdir,L"rts",0,report));
+    assert(launch_report.open(report,"stand"));
+    gear=1;
+    prepare(1);
+    update_outputs(now+960);
+    assert(start_target==3 && !delivered[3]);
+    update_outputs(now+980);
+    tick(1020,true,true,3);
+    tick(1040,true,true);
+    tick(1060,true,true);
+    tick(1400,true,true);
+    assert(!delivered[3]);
+    launch_report.close();
+    data=read_input_file(report);
+    auto requested=data.find("\trequested\t3\t0\n");
+    auto confirmed=data.find("\trequested\t3\t3\n");
+    auto cleared=data.find("\tcomplete\t0\t0\n");
+    assert(data.find("\twaiting\t0\t0\n")<requested);
+    assert(requested<confirmed && confirmed<cleared && cleared!=std::string::npos);
+    assert(data.find("\tcomplete\t0\t3\n")<cleared);
+    assert(DeleteFileW(report));
+    prepare(1);
+    update_outputs(now+960);
+    tick(995,false,true);assert(!delivered[3]);
+    prepare(1);
+    update_outputs(now+960);
+    engine_rpm=1057;tick(1000,true,true);assert(!delivered[3]);
+    prepare(1);
+    update_outputs(now+960);
+    tick(1360,true,true);assert(!delivered[3]);
+    prepare(0);
+    update_outputs(now+760);
+    tick(820,true,true,2);
+    pedals.electric=1;
+    update_outputs(now+970);
+    tick(1040,true,true,3);
+    tick(1100,true,false);
+    puts("PASS: delayed ignition polls, stock start, timeout and Alt/R cancellation");
     gear=1;
     prepare(1);
     tick(210,true,false);
@@ -300,31 +340,91 @@ static void test_viper_start(HBench &bench,unsigned w){
         now+=ms;
     }
 
-    // The .21 trace reached 4300 rpm at 0 km/h, 810 ms after Alt-up.
-    // Get to the working end of the pedal quickly without dumping it.
-    for(bool gas:{true,false})for(int dt:{8,16,33,50}){
-        setup(1,gas?1440.f:1030.f,0,gas);
+    // Persist launch frames independently from ordinary shifts. Logging
+    // must not change the axis and must survive the next six road shifts.
+    {
+        wchar_t dir[MAX_PATH],name[MAX_PATH];
+        assert(GetTempPathW(MAX_PATH,dir) && GetTempFileNameW(dir,L"rts",0,name));
+        assert(launch_report.open(name,"stand"));
+        scs_telemetry_frame_start_t frame{};frame.paused_simulation_time=1234567;
+        frame_start(0,&frame,nullptr);
+        scs_value_t raw{};raw.type=SCS_VALUE_TYPE_fvector;raw.value_fvector.z=-2.5f;
+        sample("",0,&raw,(void*)11);
+        setup(1,2100,0);
+        for(int ms=16;ms<=2608;ms+=16){
+            speed=ms/200.f;
+            update_outputs(now+ms);poll();
+            if(ms==400)assert(pedal>=.22f && pedal<=.30f);
+        }
+        now+=2700;
+        for(int i=0;i<8;++i){setup(3,3500,20);now+=240;}
+        assert(launch_report.attempts.size()==1);
+        for(int i=0;i<7;++i){setup(1,1700,0);now+=310;}
+        assert(launch_report.attempts.size()==6);
+        setup(1,1750,0);
+        for(int ms=16;ms<=2608;ms+=16){speed=ms/200.f;update_outputs(now+ms);poll();}
+        launch_report.close();
+        const auto data=read_input_file(name);
+        assert(data.find("after_up_ms")!=std::string::npos && data.find("accel_z_mps2")!=std::string::npos);
+        assert(data.find("\t1234567\t")!=std::string::npos && data.find("\t-2.500\t")!=std::string::npos);
+        assert(data.find("\t950\tapproach\t")!=std::string::npos && data.find("\t950\tbite\t")!=std::string::npos);
+        assert(data.find("\t400\t")!=std::string::npos && data.find("\t2512\t")!=std::string::npos);
+        assert(std::count(data.begin(),data.end(),'\n')>=160 && data.size()<256*1024);
+        assert(DeleteFileW(name));
+        now+=2700;pedals={};
+        puts("PASS: dense launch TSV, physics time, acceleration, duration, six launches isolated from road shifts");
+    }
+    // Captured .22 first-gear launch at 50% throttle. At +422 ms the
+    // command was already 7% (ATS's fully engaged range), then 422 rpm.
+    setup(1,2174,0);
+    struct Point {int t;float rpm,kmh;};
+    const Point trace[]={{0,2174,0},{125,2602,0},{187,2823,0},{328,2453,.4f},{422,1856,1.3f},{500,422,3.4f}};
+    // The .22 report is sparse. Interpolate telemetry only, never the output.
+    unsigned i=1;
+    for(int ms=10;ms<=500;ms+=10){
+        while(trace[i].t<ms)++i;
+        const auto &a=trace[i-1],&b=trace[i];
+        const float fraction=float(ms-a.t)/(b.t-a.t);
+        engine_rpm=a.rpm+(b.rpm-a.rpm)*fraction;
+        speed=(a.kmh+(b.kmh-a.kmh)*fraction)/3.6f;
+        update_outputs(now+ms);poll();
+        if(ms==320)assert(pedal>=.22f && pedal<=.35f);
+        if(ms>=400)assert(pedal>=.22f && pedal<=.33f);
+        if(ms==420)assert(!strcmp(controls.release.phase,"recover"));
+    }
+    engine_rpm=1650;speed=4.5f;
+    for(int ms=516;ms<=1856;ms+=16){update_outputs(now+ms);poll();}
+    assert(pedal==0);now+=2000;
+    puts("PASS: .22 stall trace stays above the effective bite with falling RPM");
+    // Exercise every control duration at several frame rates. Actual speed
+    // rises as a successful start would, with no low RPM intervention.
+    for(int duration:{650,950,1500})for(bool gas:{true,false})for(int dt:{8,16,33,50}){
+        launch_ms=duration;
+        setup(1,gas?1600.f:1030.f,0,gas);
         assert(pedal==1);
         int ms=0;
-        while(pedal && ms<1000){
+        while(pedal && ms<2000){
             float before=pedal;
             ms+=dt;
+            speed=std::min(5.f,ms/125.f);
             update_outputs(now+ms);poll();
-            assert(pedal<=before && before-pedal<=.0065f*dt+.011f);
-            if(ms>=200 && ms<250)assert(pedal>=.12f && pedal<=.35f);
-            if(ms>=350 && ms<400)assert(pedal>0 && pedal<.18f);
+            assert(pedal<=before && before-pedal<=.005f*dt+.011f);
+            if(ms>=220 && ms<270)assert(pedal>=.26f && pedal<=.33f);
+            if(ms>=350 && ms<400)assert(pedal>=.19f && pedal<=.31f);
+            if(ms>300 && ms<duration-100)assert(before-pedal<=.0007f*dt+.011f);
         }
-        assert(ms>=400 && ms<=650 && pedal==0 && current()==Idle);
+        assert(ms>=duration-8 && ms<=duration+dt && pedal==0 && current()==Idle);
         now+=ms;
     }
+    launch_ms=950;
     // A bare tap must not drop an unfinished release to zero, even if
     // ATS is still reporting the old gear under load.
     setup(1,1550,0);
     update_outputs(now+50);poll();
     pressed_keys[VK_LSHIFT]=true;update_outputs(now+100);poll();
     pressed_keys[VK_LSHIFT]=false;update_outputs(now+150);poll();
-    assert(pedal>=.28f && pedal<=.38f);
-    update_outputs(now+200);poll();assert(pedal>=.23f && pedal<=.28f);
+    assert(pedal>=.44f && pedal<=.51f);
+    update_outputs(now+200);poll();assert(pedal>=.32f && pedal<=.38f);
     pressed_keys[VK_LMENU]=true;update_outputs(now+220);poll();assert(pedal==1 && lever.gear==1);
     now+=300;
     setup(1,1600,0);
@@ -334,8 +434,8 @@ static void test_viper_start(HBench &bench,unsigned w){
     update_outputs(now+350);poll();
     assert(pedal>bite && pedal<=bite+.08f);
     engine_rpm=2100;speed=2;
-    for(int i=8;i<=16;++i){update_outputs(now+i*50);poll();}
-    assert(pedal==0);now+=900;
+    for(int i=8;i<=26;++i){update_outputs(now+i*50);poll();}
+    assert(pedal==0);now+=1400;
     puts("PASS: responsive first gear, low RPM recovery and progressive bite at 8/16/33/50 ms");
     {
         constexpr int gear=-1;

@@ -34,22 +34,25 @@ struct DoubleBrake {
 // The H gearbox maps the first 10% of return travel to a fully open
 // clutch. Ease through that free travel, then progressively transmit torque.
 // Only the pedal signal changes. A new press always cancels the release.
+constexpr int min_launch_ms=650,default_launch_ms=950,max_launch_ms=1500,launch_step_ms=50;
 struct ClutchRelease {
     bool held=false,launch=false;
     int gear=0;
-    float progress=0;
+    float progress=0,last_rpm=-1,falling=0;
+    const char *phase="idle";
     uint64_t start=0,last=0;
     static float ease(float t){return t*t*(3.f-2.f*t);}
 
     int update(uint64_t now,bool pressed,bool gas,int selected,int actual,
-               float speed_mps,float rpm){
+               float speed_mps,float rpm,int launch_ms){
         if(pressed){
-            *this={};held=true;return 100;
+            *this={};held=true;phase="pressed";return 100;
         }
         if(!held && !gear)return 0;
         if(held){
-            held=false;
+            held=false;phase="idle";
             if(!selected || rpm==0)return 0;
+            phase="release";
             gear=selected;start=last=now;
             launch=(gear==1 || gear==-1) && speed_mps>=0 && speed_mps<5;
         }
@@ -58,30 +61,46 @@ struct ClutchRelease {
         if(now<last || now-last>=250 || now-start>=3000){
             *this={};return 0;
         }
-        // On the Viper the first-gear launch in .21 was still stationary at
-        // 49% pedal, then began moving at 11%. Spend time near the bite.
         const auto elapsed=now-start;
         if(launch && gear==1){
             if(actual!=1 && elapsed<180){
-                last=now;
-                return 100;
+                last=now;phase="wait-gear";return 100;
             }
+            // In ATS the effective clutch is fully engaged at 10% input.
+            // Move quickly to 32%, then meter torque through 32..10%.
+            constexpr float approach=220.f,tail=100.f;
+            const float contact=float(launch_ms)-tail;
+            const float span=contact-approach;
             float ms=float(now-last);
             last=now;
-            if(progress<1){
-                progress+=ms/180.f;
-                if(progress<=1)return int(100.5f-72.f*ease(progress));
-                ms=(progress-1)*180.f;
-                progress=1;
+            if(ms>0 && rpm>=0 && last_rpm>=0){
+                const float fall=std::max(0.f,(last_rpm-rpm)*1000.f/ms);
+                falling+=(fall-falling)*std::min(ms/80.f,1.f);
             }
-            // Only unload the engine briefly if it bogs with the gas held.
-            if(gas && rpm>0 && rpm<1200 && elapsed<700 && speed_mps<4)
-                progress=std::max(1.f,progress-ms/300.f);
-            else progress+=ms/(rpm>=3000 || speed_mps>=5?295.f:365.f);
-            if(progress>=2){*this={};return 0;}
-            const int axis=int(.5f+28.f*(1.f-ease(progress-1.f)));
-            if(!axis)*this={};
-            return axis;
+            last_rpm=rpm;
+            if(progress<approach){
+                progress+=ms;
+                phase="approach";
+                if(progress<=approach)return int(100.5f-68.f*ease(progress/approach));
+                ms=progress-approach;progress=approach;
+            }
+            phase="bite";
+            if(progress<contact && gas && rpm>0 && speed_mps>=0 && speed_mps<4 &&
+               elapsed<uint64_t(launch_ms+350)){
+                // React before the low-RPM threshold: the SDK and the
+                // effective clutch trailed the command by several frames.
+                const float limit=approach+span*(.55f+.45f*speed_mps/4.f);
+                if(rpm<1250 || (rpm<2200 && falling>3000)){
+                    phase="recover";
+                    progress=std::max(approach,progress-ms*span/380.f);
+                }else if(rpm>=1800)progress+=ms;
+                else if(progress<limit)progress=std::min(limit,progress+ms);
+                else phase="hold-bite";
+            }else progress+=ms;
+            if(progress>=float(launch_ms)){*this={};return 0;}
+            if(progress<contact)return int(32.5f-22.f*(progress-approach)/span);
+            phase="finish";
+            return int(10.5f-10.f*(progress-contact)/tail);
         }
         // Gear telemetry can lag the lever by a few frames. Keep the pedal
         // down briefly while the new gear settles, even if W is released.
@@ -120,30 +139,38 @@ struct ClutchRelease {
 // A deliberate long press with a stopped engine, confirmed gear and
 // fully open clutch. Never use the engine toggle or change the lever.
 struct InGearStart {
+    enum Signal {None=0,IgnitionOn=2,Starter=3};
     bool ready=false,power_sent=false;
     int gear=0;
-    uint64_t since=0;
-    enum Signal {None=0,IgnitionOn=2,Starter=3};
-    Signal update(uint64_t now,bool key,int selected,bool valid,bool fully_open,int electric){
+    uint64_t since=0,issued=0;
+    Signal pulse=None;
+    Signal update(uint64_t now,bool key,int selected,bool valid,bool fully_open,int electric,int sent){
         if(!key){*this={};ready=true;return None;}
         if(ready){ready=false;since=now;gear=selected;}
         if(!valid || !gear || gear!=selected || electric<0 || now-since>1400){
-            gear=0;return None;
+            gear=0;pulse=None;return None;
         }
         // Allow a few frames for SDK input and effective clutch to agree.
         if(!fully_open){
-            if(now-since>=180)gear=0;
+            if(now-since>=180){gear=0;pulse=None;}
             return None;
         }
-        // Give the original action priority. Each dedicated SDK input is
-        // pulsed once and the starter requires actual electrical power.
+        // Input polling and telemetry frames are independent. Keep one
+        // rising edge for at least 100 ms, up to 300 ms if polling is late.
+        if(pulse!=None){
+            const auto dt=now-issued;
+            const bool done=pulse==IgnitionOn?electric==1:electric==0;
+            if(!done && dt<300 && (dt<100 || sent!=pulse))return pulse;
+            const bool cranked=pulse==Starter;
+            pulse=None;
+            if(cranked){gear=0;return None;}
+        }
         if(!electric && !power_sent && now-since>=550){
-            power_sent=true;return IgnitionOn;
+            power_sent=true;issued=now;pulse=IgnitionOn;
+        }else if(electric && now-since>=750){
+            issued=now;pulse=Starter;
         }
-        if(electric && now-since>=750){
-            gear=0;return Starter;
-        }
-        return None;
+        return pulse;
     }
 };
 

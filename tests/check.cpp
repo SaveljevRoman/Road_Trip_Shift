@@ -475,19 +475,36 @@ int wmain(int argc,wchar_t **argv) {
         speed_valid=true;speed=0;
         frame_end(0,nullptr,nullptr);
     };
-    for(char section:{'0','1','2','3'}){
+    assert(launch_ms==950);
+    for(char section:{'0','1','2','3','5'}){
         parked_frame(false,false);
         parked_frame(true,true);parked_frame(true,true);
         assert(menu==Menu::Home && shown);
         parked_frame(false,false);
         if(section!='0')tap(section);
         if(section=='2'){tap(VK_RIGHT);assert(draft_brake==21);}
-        assert(menu==(section=='0'?Menu::Home:section=='1'?Menu::Kickdown:section=='2'?Menu::Brake:Menu::Clutch));
+        if(section=='5'){tap(VK_LEFT);assert(draft_launch==900);}
+        assert(menu==(section=='0'?Menu::Home:section=='1'?Menu::Kickdown:section=='2'?Menu::Brake:
+                      section=='5'?Menu::Launch:Menu::Clutch));
         parked_frame(true,false);parked_frame(true,true);parked_frame(true,true);
         assert(menu==Menu::Closed && !shown && enabled && current()==Idle);
         assert(brake_tenths==20 && kick_key==VK_LMENU && !clutch_key);
     }
     parked_frame(false,false);
+    assert(launch_ms==950);
+    menu=Menu::Home;waiting=false;tap('5');tap(VK_RIGHT);
+    assert(menu==Menu::Launch && settings_text("").find("1000")!=std::string::npos);
+    tap(VK_RETURN);load_settings();assert(menu==Menu::Closed && launch_ms==1000);
+    menu=Menu::Home;tap('5');
+    for(int i=0;i<30;++i)tap(VK_RIGHT);
+    assert(draft_launch==1500);
+    for(int i=0;i<30;++i)tap(VK_LEFT);
+    assert(draft_launch==650);
+    tap(VK_ESCAPE);load_settings();assert(launch_ms==1000);
+    menu=Menu::Home;tap('5');tap(VK_BACK);tap(VK_RETURN);
+    load_settings();assert(launch_ms==950 && brake_tenths==20);
+    assert(!save_launch(600) && !save_launch(651) && !save_launch(1550));
+    puts("PASS: launch adjustment, step, limits, cancel, save and default");
     // Keep Ctrl held between taps.
     parked_frame(true,true);parked_frame(true,false);parked_frame(true,true);
     assert(menu==Menu::Closed && !shown);

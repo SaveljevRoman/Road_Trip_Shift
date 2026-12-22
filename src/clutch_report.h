@@ -1,6 +1,7 @@
 #pragma once
 #include "ats/binding_worker.h"
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <deque>
 #include <memory>
@@ -8,11 +9,13 @@
 
 namespace roadtrip {
 struct PedalSample {
+    uint64_t sim_us=0;
+    float accel_z=NAN;
     int throttle=-1,effective=-1,brake=-1,running=-1,parking=-1,electric=-1;
 };
 
 // Limited to clutch and lever attempts. Never record keyboard events.
-struct ClutchReport {
+struct SnapshotLog {
     struct File {
         std::wstring path;
         SRWLOCK lock=SRWLOCK_INIT;
@@ -23,11 +26,6 @@ struct ClutchReport {
     ReadWorker<Target,bool> writer;
     std::deque<std::string> attempts;
     std::string header;
-    ULONGLONG start=0,after=0;
-    unsigned step=0;
-    bool held=false;
-    int last_engine=-1,last_power=-1;
-
     static bool flush(Target &target){
         std::string data;
         AcquireSRWLockExclusive(&target->lock);
@@ -52,21 +50,33 @@ struct ClutchReport {
         ReleaseSRWLockExclusive(&file->lock);
         writer.request();
     }
-    bool open(const std::wstring &path,const char *version){
+    bool connect(const std::wstring &path){
         file=std::make_shared<File>();file->path=path;
         if(!writer.start(file,flush)){file.reset();return false;}
-        attempts.clear();held=false;after=0;
+        attempts.clear();return true;
+    }
+    void close(){
+        if(!file)return;
+        if(writer.stop(2000))flush(file);
+        file.reset();
+    }
+};
+
+struct ClutchReport:SnapshotLog {
+    ULONGLONG start=0,after=0;
+    unsigned step=0;
+    bool held=false;
+    int last_engine=-1,last_power=-1;
+
+    bool open(const std::wstring &path,const char *version){
+        if(!connect(path))return false;
+        held=false;after=0;
         header=std::string("Road Trip Shift ")+version+
             " | clutch check | -1 = no signal, ? = unavailable\n"
             "ms event mode device armed request sdk input_pct effective_pct gear rpm kmh h_state lever applied model "
             "target_pct sent_pct throttle_pct effective_throttle_pct brake_pct engine_on parking electric_on ignition_request ignition_sdk\n";
         publish();
         return true;
-    }
-    void close(){
-        if(!file)return;
-        if(writer.stop(2000))flush(file);
-        file.reset();
     }
     void cancel(){
         if(!file || (!held && !after))return;
@@ -90,7 +100,7 @@ struct ClutchReport {
             constexpr unsigned points[]={150,500,1000,2000};
             while(step<4 && now-start>=points[step]){++step;event="hold";}
             if(pedals.running!=last_engine || pedals.electric!=last_power)event="engine";
-            if(ignition)event=ignition==2?"power-on":"starter";
+            if(ignition && ignition!=sent_ignition)event=ignition==2?"power-on":"starter";
             else if(sent_ignition)event="sent";
         }else if(after && now>=after){
             constexpr unsigned points[]={100,180,300,400,500,600,800,1200,1600,2000,2500,3100,3600};
@@ -112,6 +122,68 @@ struct ClutchReport {
                  pedals.electric,ignition,sent_ignition);
         attempts.back()+=line;
         publish();
+    }
+};
+
+// Preserve launches even after the short clutch summary rotates on road
+// shifts. Only record a short window, with disk writes batched off-thread.
+struct LaunchReport:SnapshotLog {
+    bool active=false,held=false;
+    unsigned number=0;
+    ULONGLONG start=0,up=0,last=0,published=0;
+    int previous_gear=0,previous_ignition=0,previous_sent=0,previous_running=-1,previous_power=-1;
+    const char *version=nullptr,*previous_status=nullptr;
+
+    bool open(const std::wstring &path,const char *build){
+        if(!connect(path))return false;
+        version=build;active=held=false;number=0;
+        header="version\ttrial\tms\tafter_up_ms\tsim_us\tlaunch_ms\tphase\tgear\tlever\tkmh\trpm\taccel_z_mps2\t"
+               "target_pct\tsent_pct\tinput_pct\teffective_pct\tgas_pct\teffective_gas_pct\tbrake_pct\t"
+               "engine_on\telectric_on\tparking\th_applied\tstart_status\tignition_request\tignition_sdk\n";
+        // Keep the previous file until this session has data.
+        return true;
+    }
+    void cancel(){
+        if(!active)return;
+        active=held=false;
+        if(file)publish();
+    }
+    void close(){cancel();SnapshotLog::close();}
+    void sample(ULONGLONG now,bool pressed,float kmh,float rpm,int gear,int lever,
+                int duration,const char *phase,int target,int sent,int input,int effective,
+                const PedalSample &p,bool applied,const char *status,int ignition,int sdk){
+        if(!file)return;
+        const bool begin=pressed && !held;
+        if(begin){
+            cancel();
+            if(kmh<0 || kmh>=18)return;
+            if(attempts.size()>=6)attempts.pop_front();
+            attempts.emplace_back();++number;active=held=true;start=now;up=0;
+        }
+        if(!active)return;
+        const bool release=held && !pressed;
+        if(release){held=false;up=now;}
+        const bool changed=begin || release || previous_gear!=gear || previous_running!=p.running ||
+            previous_power!=p.electric || previous_ignition!=ignition || previous_sent!=sdk ||
+            previous_status!=status;
+        const bool end=!pressed && now-up>=2500;
+        auto &rows=attempts.back();
+        if(!changed && !end && (now-last<(pressed?200:15) || (pressed && rows.size()>6500)))return;
+        if(pressed && rows.size()>12000)return;
+        previous_gear=gear;previous_running=p.running;previous_power=p.electric;
+        previous_ignition=ignition;previous_sent=sdk;previous_status=status;last=now;
+        char line[384];
+        auto actual=gear==INT_MIN?std::string("?"):std::to_string(gear);
+        snprintf(line,sizeof line,
+            "%s\t%u\t%llu\t%lld\t%llu\t%d\t%s\t%s\t%d\t%.3f\t%.0f\t%.3f\t"
+            "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%d\n",
+            version,number,(unsigned long long)(now-start),pressed?-1LL:(long long)(now-up),
+            (unsigned long long)p.sim_us,duration,phase,actual.c_str(),lever,kmh,rpm,p.accel_z,
+            target,sent,input,effective,p.throttle,p.effective,p.brake,p.running,p.electric,p.parking,
+            int(applied),status,ignition,sdk);
+        rows+=line;
+        if(end)cancel();
+        else if(changed || now-published>=250){published=now;publish();}
     }
 };
 }
