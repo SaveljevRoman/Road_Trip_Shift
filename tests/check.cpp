@@ -266,6 +266,12 @@ static void test_cruise() {
     sample("",0,&raw,(void*)5);
     raw.value_float.value=2;
     sample("",0,&raw,nullptr);
+    raw.value_float.value=1;sample("",0,&raw,(void*)6);
+    raw.value_float.value=.62f;sample("",0,&raw,(void*)7);
+    raw.value_float.value=.13f;sample("",0,&raw,(void*)1);
+    raw.type=SCS_VALUE_TYPE_bool;
+    raw.value_bool.value=1;sample("",0,&raw,(void*)8);
+    raw.value_bool.value=0;sample("",0,&raw,(void*)9);
     auto now=GetTickCount64();
     for(auto offset:{150,500,1000,2000,3000})update_outputs(now+offset);
     wait_for("hold H 1 1 1 1 100 0 2 1500 7.2");
@@ -274,6 +280,7 @@ static void test_cruise() {
     while(power_input_event(&out,0,nullptr)==SCS_RESULT_ok){}
     frame_start(0,nullptr,nullptr);
     update_outputs(now+3400);
+    update_outputs(now+4300);update_outputs(now+6700);
     clutch_report.close();
     auto report=read_input_file(name);
     assert(report.find("released H 1 1 0 0 -1 -1 ?")!=std::string::npos);
@@ -281,13 +288,17 @@ static void test_cruise() {
     size_t count=0;
     for(auto pos=report.find("down ");pos!=std::string::npos;pos=report.find("down ",pos+1))++count;
     assert(report.find("virtual")!=std::string::npos);
+    assert(report.find(" 100 62 13 1 0\n")!=std::string::npos);
+    assert(report.find("follow H")!=std::string::npos);
+    assert(report.find(" -1 -1 -1 -1 -1\n")!=std::string::npos);
     assert(count==6 && DeleteFileW(name));
     puts("PASS: live clutch file, automatic suppression, manual SDK/input/effective mismatch, release, last six attempts");
     kick_key=clutch_key=VK_LMENU;
     configure("hshifter");bench.prepare();
     test_h_adapter(page+3000,bench);
+    test_viper_start(bench,w);
     // inspect() consumed SDK events directly, outside the frame recorder.
-    axis=delivered[0];pedal=delivered[1];
+    axis=delivered[0]/100;pedal=delivered[1]/100;
     configure("automatic");expected=Shifter::Automatic;frame(false,false,false);
     frame(true,true,true);frame(false,false,false);
     configure("manual");expected=Shifter::Manual;frame(false,false,false);frame(true,true,false);

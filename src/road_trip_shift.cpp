@@ -16,7 +16,7 @@
 #include "clutch_report.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.4.19 experimental";
+static constexpr auto VERSION="0.4.20 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -52,7 +52,9 @@ static bool boost_enabled=true,waiting;
 enum class Menu {Closed,Home,Kickdown,Brake,Clutch};
 static Menu menu=Menu::Closed;
 static int draft_brake=default_brake;
-static int delivered[2]={-1,-1};
+static int delivered[2]={-1,-1}; // SDK axes in percent, -1 if unknown
+static std::atomic<int> clutch_target{};
+static roadtrip::PedalSample pedals;
 // The optional display and automatic clutch report never drive the controls.
 static roadtrip::ClutchReport clutch_report;
 static char model_id[64]="?";
@@ -102,7 +104,7 @@ static void show_program() {
 }
 static void reset_controls() {
     clutch_report.cancel();release_h();
-    request=Idle;power_axis_until=0;
+    request=Idle;power_axis_until=0;clutch_target=0;
     brake_actor=0;controls={};
 }
 static void leave_drive() {
@@ -285,11 +287,16 @@ static void SCSAPIFUNC frame_start(scs_event_t,const void *info,scs_context_t) {
     auto start=static_cast<const scs_telemetry_frame_start_t*>(info);
     if(start && (start->flags&SCS_TELEMETRY_FRAME_START_FLAG_timer_restart))leave_drive();
     speed_valid=brake_sample=false;clutch_input=clutch_effective=-1;
-    engine_gear=INT_MIN;engine_rpm=-1;
+    engine_gear=INT_MIN;engine_rpm=-1;pedals={};
 }
 static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_context_t context) {
     if((intptr_t)context==4){
         if(v && v->type==SCS_VALUE_TYPE_s32)engine_gear=v->value_s32.value;
+        return;
+    }
+    if((intptr_t)context==8 || (intptr_t)context==9){
+        if(v && v->type==SCS_VALUE_TYPE_bool)
+            ((intptr_t)context==8?pedals.running:pedals.parking)=v->value_bool.value!=0;
         return;
     }
     if(!v || v->type!=SCS_VALUE_TYPE_float || !std::isfinite(v->value_float.value))return;
@@ -297,7 +304,13 @@ static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_co
     switch((intptr_t)context){
         case 0:speed=value;speed_valid=true;break;
         case 5:engine_rpm=value;break;
-        case 1:brake=value;brake_sample=value>=0 && value<=1;break;
+        case 1:brake=value;brake_sample=value>=0 && value<=1;
+            if(brake_sample)pedals.brake=int(value*100+.5f);
+            break;
+        case 6:case 7:
+            if(value>=0 && value<=1)
+                ((intptr_t)context==6?pedals.throttle:pedals.effective)=int(value*100+.5f);
+            break;
         case 2:case 3:
             if(value>=0 && value<=1)
                 ((intptr_t)context==2?clutch_input:clutch_effective)=int(value*100+0.5f);
@@ -336,15 +349,20 @@ static void update_outputs(ULONGLONG now) {
             h_gear=lever.gear;h_until=now+250;h_owner=actor;
         }
     }
-    power_axis_until=(power || clutch)?now+250:0;
-    request=power?Power:clutch?Clutch:Idle;
+    if(!eligible)controls.launch={};
+    const int target=eligible?controls.launch.update(now,clutch,gas || pedals.throttle>0,
+        lever.gear,engine_gear,speed_valid?std::fabs(speed):-1.f,pedals.running==0?0.f:engine_rpm):0;
+    clutch_target=target;
+    power_axis_until=(power || target)?now+250:0;
+    request=power?Power:target?Clutch:Idle;
     const char *status=!h_mode?"other-mode":!t56?"vehicle-or-ratios":!h_hook_ready?"no-hook":
         !candidate?"key-or-device":!actor?"no-player":t56_actor!=actor?"vehicle-changed":
-        !eligible?h_reason.load():lever.engaged?"virtual":"ready";
+        !eligible?h_reason.load():!controls.clutch_armed?"release-key":
+        target && !clutch?"launch":lever.engaged?"virtual":"ready";
     clutch_report.sample(now,clutch_down,shifter_label,power_device_registered && power_device_active,
                          controls.clutch_armed,clutch,delivered[1],clutch_input,clutch_effective,
                          engine_gear,engine_rpm,speed_valid?std::fabs(speed)*3.6f:-1.f,
-                         status,lever.gear,h_applied.load(),h_mode?model_id:"-");
+                         status,lever.gear,h_applied.load(),h_mode?model_id:"-",target,pedals);
     bool ok;
     if(clutch_report.writer.take(ok) && !ok)log("Road Trip Shift: cannot write clutch-check.txt");
 }
@@ -397,11 +415,11 @@ static scs_result_t SCSAPIFUNC power_input_event(scs_input_event_t *event,scs_u3
     if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation)power_input_activity(1,nullptr);
     // ATS polls until not_found. Release the old axis before raising the other.
     const auto state=current();
-    const int target[2]={state==Power,state==Clutch};
-    for(int value:{0,1}){
+    const int target[2]={state==Power?100:0,state==Clutch?clutch_target.load():0};
+    for(bool raise:{false,true}){
         for(int i=0;i<2;++i){
-            if(target[i]!=value || delivered[i]==value)continue;
-            delivered[i]=value;event->input_index=i;event->value_float.value=float(value);
+            if((target[i]>0)!=raise || delivered[i]==target[i])continue;
+            delivered[i]=target[i];event->input_index=i;event->value_float.value=target[i]/100.f;
             return SCS_RESULT_ok;
         }
     }
@@ -449,10 +467,12 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
        !subscribe(SCS_TELEMETRY_EVENT_frame_start,frame_start) || !subscribe(SCS_TELEMETRY_EVENT_frame_end,frame_end))
         return SCS_RESULT_generic_error;
     const char *names[]={"truck.speed","truck.input.brake","truck.input.clutch","truck.effective.clutch",
-                         "truck.engine.gear","truck.engine.rpm"};
-    for(int i=0;i<6;i++){
+                         "truck.engine.gear","truck.engine.rpm","truck.input.throttle",
+                         "truck.effective.throttle","truck.engine.enabled","truck.brake.parking"};
+    for(unsigned i=0;i<sizeof(names)/sizeof(*names);i++){
         auto flags=SCS_TELEMETRY_CHANNEL_FLAG_each_frame|SCS_TELEMETRY_CHANNEL_FLAG_no_value;
-        if(api->register_for_channel(names[i],SCS_U32_NIL,i==4?SCS_VALUE_TYPE_s32:SCS_VALUE_TYPE_float,flags,sample,(void*)(intptr_t)i)!=SCS_RESULT_ok)
+        auto type=i==4?SCS_VALUE_TYPE_s32:i>=8?SCS_VALUE_TYPE_bool:SCS_VALUE_TYPE_float;
+        if(api->register_for_channel(names[i],SCS_U32_NIL,type,flags,sample,(void*)(intptr_t)i)!=SCS_RESULT_ok)
             log("Unavailable: %s",names[i]);
     }
     if(!clutch_report.open(folder+L"\\clutch-check.txt",VERSION))log("Clutch report worker unavailable");

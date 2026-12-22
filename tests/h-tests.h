@@ -94,3 +94,74 @@ static void test_h_adapter(unsigned char *code,HBench &b){
     clutch_key=VK_LMENU;keys(false,false,false);reset_controls();
     puts("PASS: H-only gear and clutch adapter, neutral/reverse, native controls, player guard and reset");
 }
+
+// Reproduce the two starts in clutch-check.txt. The engine is running at
+// release, W is held, and the previous build dropped the SDK pedal to zero.
+static void test_viper_start(HBench &bench,unsigned w){
+    scs_input_event_t out{};
+    float pedal=-1,gas_axis=-1;
+    auto now=GetTickCount64();
+    auto poll=[&]{
+        int events=0;
+        while(power_input_event(&out,0,nullptr)==SCS_RESULT_ok){
+            assert(++events<=2);
+            (out.input_index?pedal:gas_axis)=out.value_float.value;
+        }
+        assert(gas_axis==0 && pedal>=0 && pedal<=1);
+    };
+    auto setup=[&](int gear,float rpm,float speed_mps){
+        power_input_activity(1,nullptr);
+        pressed_keys[VK_LMENU]=false;pressed_keys[w]=true;
+        engine_gear=gear;engine_rpm=rpm;speed_valid=true;speed=speed_mps;
+        bench.poll();update_outputs(now);poll();
+        assert(pedal==0);
+        pressed_keys[VK_LMENU]=true;
+        update_outputs(now+10);poll();assert(pedal==1);
+        pressed_keys[VK_LMENU]=false;
+        update_outputs(now+300);poll();
+        now+=300;
+    };
+    for(int gear:{1,-1}){
+        setup(gear,gear==1?3495.f:1980.f,0);
+        assert(pedal>.75f);
+        for(int i=1;i<=6;++i){
+            update_outputs(now+i*50);poll();
+        }
+        assert(pedal>.60f && pedal<.9f);
+        float before=pedal;
+        engine_rpm=1050;
+        update_outputs(now+350);poll();
+        assert(pedal>=before);
+        // Re-depress during the ramp. No delayed engagement afterwards.
+        pressed_keys[VK_LMENU]=true;update_outputs(now+370);poll();assert(pedal==1);
+        update_outputs(now+800);poll();assert(pedal==1);
+        pressed_keys[VK_LMENU]=false;update_outputs(now+850);poll();
+        engine_rpm=2100;speed=gear*6.f;
+        for(int i=1;i<=12;++i){
+            update_outputs(now+850+50*i);poll();
+        }
+        assert(pedal==0 && current()==Idle);
+        now+=1500;
+    }
+    setup(1,1050,0);
+    for(int i=1;i<=70;++i){
+        update_outputs(now+i*50);poll();
+    }
+    assert(pedal==0); // bounded even if the car fails to move
+    now+=3600;
+    setup(0,2000,0);assert(pedal==0);
+    setup(2,2000,0);assert(pedal==0);
+    setup(1,2200,10);assert(pedal==0);
+    setup(1,0,0);assert(pedal==0);
+    setup(1,2300,0);
+    pressed_keys[w]=false;update_outputs(now+10);
+    for(int i=1;i<=12;++i){update_outputs(now+10+i*50);poll();}
+    assert(pedal==0);
+    setup(1,2700,0);power_axis_until=0;poll();assert(pedal==0);
+    setup(1,2700,0);power_input_activity(0,nullptr);poll();assert(pedal==0);
+    setup(1,2700,0);activity(SCS_TELEMETRY_EVENT_paused,nullptr,nullptr);poll();assert(pedal==0);
+    activity(SCS_TELEMETRY_EVENT_started,nullptr,nullptr);
+    setup(1,2700,0);vehicle("other");poll();assert(pedal==0);
+    pressed_keys[w]=false;vehicle();
+    puts("PASS: H Viper launch, RPM recovery, W release, timeout, immediate re-press, speed, pause and vehicle isolation");
+}
