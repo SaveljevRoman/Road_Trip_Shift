@@ -29,6 +29,7 @@ struct TestHud : NativeHud {
 #undef GetWindowThreadProcessId
 #include <cassert>
 #include "signature-tests.h"
+#include "h-tests.h"
 
 static float stock_value(void *ptr){return *static_cast<float*>(ptr);}
 static void test_cruise() {
@@ -89,6 +90,8 @@ static void test_cruise() {
             else {assert(event.input_index==1);pedal=(int)event.value_float.value;}
             assert(axis!=1 || pedal!=1);
         }
+        if(axis!=int(expect) || pedal!=int(clutch))
+            fprintf(stderr,"SDK %s: got %d,%d want %d,%d\n",shifter_label,axis,pedal,expect,clutch);
         assert(axis==int(expect) && pedal==int(clutch));
         assert(read_mode(&selected)==(expect?roadtrip::high_power:selected));
         assert(current()==(expect?Power:clutch?Clutch:Idle));
@@ -146,6 +149,23 @@ static void test_cruise() {
     for(auto type:{"manual","hshifter"}){
         configure(type);
         frame(false,false,false);
+        pressed_keys['V']=true;frame(false,false,false); // no verified vehicle
+        pressed_keys['V']=false;frame(false,false,false);
+    }
+    HBench bench((uintptr_t)actor);
+    vehicle();configure("manual");bench.poll();frame(false,false,false);
+    pressed_keys['V']=true;frame(false,false,false);pressed_keys['V']=false;
+    configure("hshifter");
+    vehicle("dodge.challengr_23");bench.poll();frame(false,false,false);
+    pressed_keys['V']=true;frame(false,false,false);pressed_keys['V']=false;
+    vehicle("dodge.vipergts_02",.6f);bench.poll();frame(false,false,false);
+    pressed_keys['V']=true;frame(false,false,false);pressed_keys['V']=false;
+    vehicle("dodge.vipergts_02",.5f,false);bench.poll();frame(false,false,false);
+    pressed_keys['V']=true;frame(false,false,false);pressed_keys['V']=false;
+    vehicle();
+    for(auto type:{"hshifter"}){
+        configure(type);bench.poll();
+        frame(false,false,false);
         pressed_keys['V']=true;
         frame(false,false,false,false,true);
         frame(true,true,false,false,true); // kickdown key inert in manual
@@ -178,7 +198,7 @@ static void test_cruise() {
         frame(false,false,false);
     }
     // A mode change may happen between two SDK polls.
-    configure("manual");frame(false,false,false);
+    configure("hshifter");bench.poll();frame(false,false,false);
     pressed_keys['V']=true;frame(false,false,false,false,true);
     configure("automatic");update_outputs(GetTickCount64());
     pressed_keys[w]=pressed_keys[VK_LMENU]=true;
@@ -192,7 +212,7 @@ static void test_cruise() {
     // real changes in shifter.type. The probe must never force an axis.
     kick_key=0;clutch_key=VK_LMENU;
     auto inspect=[&](const char *type,bool alt,int input,int effective,const char *label){
-        configure(type);
+        configure(type);bench.poll();
         pressed_keys[VK_LMENU]=false;
         update_outputs(GetTickCount64());
         pressed_keys[VK_LMENU]=alt;
@@ -214,8 +234,8 @@ static void test_cruise() {
         assert(!check_until && count==hud.messages);
     };
     inspect("automatic",true,0,100,"Авто  Кл 1  Запр 0  SDK 0  Вход 0%  Факт 100%");
-    inspect("manual",true,100,0,"Секв  Кл 1  Запр 1  SDK 1  Вход 100%  Факт 0%");
-    inspect("manual",true,0,0,"Секв  Кл 1  Запр 1  SDK 1  Вход 0%  Факт 0%");
+    inspect("manual",true,100,0,"Секв  Кл 1  Запр 0  SDK 0  Вход 100%  Факт 0%");
+    inspect("manual",true,0,0,"Секв  Кл 1  Запр 0  SDK 0  Вход 0%  Факт 0%");
     inspect("hshifter",true,100,100,"H  Кл 1  Запр 1  SDK 1  Вход 100%  Факт 100%");
     inspect("manual",false,-1,-1,"Секв  Кл 0  Запр 0  SDK 0  Вход ?  Факт ?");
     puts("PASS: separate clutch key, request, SDK event, input, effective and missing values; timeout");
@@ -238,7 +258,8 @@ static void test_cruise() {
         update_outputs(GetTickCount64()+500);
     }
     wait_for("hold Авто 1 0 0 0 0 100");
-    inspect("manual",true,100,0,"Секв  Кл 1  Запр 1  SDK 1  Вход 100%  Факт 0%");
+    wait_for("other-mode");
+    inspect("hshifter",true,100,0,"H  Кл 1  Запр 1  SDK 1  Вход 100%  Факт 0%");
     scs_value_t raw{};raw.type=SCS_VALUE_TYPE_s32;raw.value_s32.value=2;
     sample("",0,&raw,(void*)4);
     raw.type=SCS_VALUE_TYPE_float;raw.value_float.value=1500;
@@ -247,7 +268,7 @@ static void test_cruise() {
     sample("",0,&raw,nullptr);
     auto now=GetTickCount64();
     for(auto offset:{150,500,1000,2000,3000})update_outputs(now+offset);
-    wait_for("hold Секв 1 1 1 1 100 0 2 1500 7.2");
+    wait_for("hold H 1 1 1 1 100 0 2 1500 7.2");
     pressed_keys[VK_LMENU]=false;
     update_outputs(now+3100);
     while(power_input_event(&out,0,nullptr)==SCS_RESULT_ok){}
@@ -255,13 +276,25 @@ static void test_cruise() {
     update_outputs(now+3400);
     clutch_report.close();
     auto report=read_input_file(name);
-    assert(report.find("released Секв 1 1 0 0 -1 -1 ?")!=std::string::npos);
-    assert(report.find("down H")==std::string::npos);
+    assert(report.find("released H 1 1 0 0 -1 -1 ?")!=std::string::npos);
+    assert(report.find("down H")==report.rfind("down H"));
     size_t count=0;
     for(auto pos=report.find("down ");pos!=std::string::npos;pos=report.find("down ",pos+1))++count;
+    assert(report.find("virtual")!=std::string::npos);
     assert(count==6 && DeleteFileW(name));
     puts("PASS: live clutch file, automatic suppression, manual SDK/input/effective mismatch, release, last six attempts");
-    clutch_key=0;
+    kick_key=clutch_key=VK_LMENU;
+    configure("hshifter");bench.prepare();
+    test_h_adapter(page+3000,bench);
+    // inspect() consumed SDK events directly, outside the frame recorder.
+    axis=delivered[0];pedal=delivered[1];
+    configure("automatic");expected=Shifter::Automatic;frame(false,false,false);
+    frame(true,true,true);frame(false,false,false);
+    configure("manual");expected=Shifter::Manual;frame(false,false,false);frame(true,true,false);
+    configure("hshifter");bench.poll();frame(true,true,false);
+    frame(false,false,false);frame(true,true,false,false,true);
+    vehicle("other");frame(true,true,false);
+    frame(false,false,false);brake_game_root=0;h_hook_ready=false;clutch_key=0;
     puts("PASS: clutch press/hold/release, shifter transitions, pause, focus, disconnect, simultaneous inputs and axis order");
     assert(restore());
     for(unsigned i=0;i<3;i++)assert(!memcmp(page+patches[i].rva,variants[i],7));
@@ -288,6 +321,11 @@ int wmain(int argc,wchar_t **argv) {
         HMODULE image=LoadLibraryExW(argv[1],nullptr,LOAD_LIBRARY_AS_IMAGE_RESOURCE|LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE);
         assert(image);uintptr_t mapped=(uintptr_t)image&~(uintptr_t)3;
         assert(validate_sites(mapped));
+        uint32_t gate=0,accessor=0;
+        assert(roadtrip::resolve_h_site(mapped,gate,accessor) && gate && accessor);
+        assert(!memcmp((void*)(mapped+gate),"\xff\x90\x88\x00\x00\x00",6));
+        assert(!memcmp((void*)(mapped+accessor),"\x0f\xb6\x81\xdc\x00\x00\x00\xc3",8));
+        printf("PASS: unique H clutch decision verified against ATS image at %x\n",gate);
         roadtrip::BrakeSites brake_sites;assert(roadtrip::resolve_brake_sites(mapped,brake_sites));
         roadtrip::HudSites hud;assert(roadtrip::resolve_hud_sites(mapped,hud));
         std::puts("PASS: native HUD keyed show/expiry and live root signatures validated against the installed ATS image (not executed).");
@@ -333,11 +371,14 @@ int wmain(int argc,wchar_t **argv) {
     menu=Menu::Home;tap('1');tap(VK_ESCAPE);
     assert(menu==Menu::Closed && kick_key==VK_LMENU);
     menu=Menu::Home;tap('3');assert(menu==Menu::Clutch);
-    tap(VK_LMENU);assert(menu==Menu::Clutch && !clutch_key);
-    tap('S');tap('W');assert(menu==Menu::Clutch && !clutch_key);
+    tap('S');tap('W');tap('N');tap(VK_LSHIFT);assert(menu==Menu::Clutch && !clutch_key);
+    tap(VK_LMENU);load_settings();assert(menu==Menu::Closed && clutch_key==VK_LMENU && kick_key==VK_LMENU);
+    menu=Menu::Home;tap('3');
     tap('V');load_settings();assert(clutch_key=='V' && kick_key==VK_LMENU);
-    menu=Menu::Home;tap('1');tap('V');assert(menu==Menu::Kickdown && kick_key==VK_LMENU);
-    tap(VK_ESCAPE);
+    menu=Menu::Home;tap('1');tap('V');load_settings();
+    assert(menu==Menu::Closed && kick_key=='V' && clutch_key=='V');
+    menu=Menu::Home;tap('1');tap(VK_DELETE);load_settings();assert(!kick_key && clutch_key=='V');
+    menu=Menu::Home;tap('1');tap(VK_LMENU);
     menu=Menu::Home;tap('3');tap(VK_ESCAPE);assert(clutch_key=='V');
     menu=Menu::Home;tap('3');tap('B');load_settings();assert(clutch_key=='B');
     menu=Menu::Home;tap('3');tap(VK_DELETE);load_settings();assert(!clutch_key && kick_key==VK_LMENU);

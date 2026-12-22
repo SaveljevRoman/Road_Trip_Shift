@@ -16,7 +16,7 @@
 #include "clutch_report.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.4.18 experimental";
+static constexpr auto VERSION="0.4.19 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -26,7 +26,7 @@ static void log(const char *fmt,...) {
     game_log(SCS_LOG_TYPE_message,line);
 }
 
-// Power alone overrides the native program. Clutch only feeds the SDK.
+// Power alone overrides the native program. H gear selection and clutch are gated separately.
 enum Request : unsigned char {Idle,Power,Clutch};
 enum class Shifter {Unknown,Automatic,Manual};
 static Shifter shifter=Shifter::Unknown;
@@ -55,6 +55,7 @@ static int draft_brake=default_brake;
 static int delivered[2]={-1,-1};
 // The optional display and automatic clutch report never drive the controls.
 static roadtrip::ClutchReport clutch_report;
+static char model_id[64]="?";
 static int engine_gear=INT_MIN;
 static float engine_rpm=-1;
 static ULONGLONG check_until,check_next;
@@ -100,7 +101,7 @@ static void show_program() {
     else show(std::fabs(selected)<0.001f?"КПП: адаптация выкл.":"КПП: другой режим");
 }
 static void reset_controls() {
-    clutch_report.cancel();
+    clutch_report.cancel();release_h();
     request=Idle;power_axis_until=0;
     brake_actor=0;controls={};
 }
@@ -137,7 +138,7 @@ static void load_settings() {
     kick_key=GetPrivateProfileIntW(L"commands",L"kickdown_vk",0,ini.c_str());
     if(kick_key>254)kick_key=0;
     clutch_key=GetPrivateProfileIntW(L"commands",L"clutch_vk",0,ini.c_str());
-    if(clutch_key>254 || clutch_key==kick_key)clutch_key=0;
+    if(clutch_key>254)clutch_key=0;
     interval=std::clamp(GetPrivateProfileIntW(L"input",L"double_tap_ms",300,ini.c_str()),100u,700u);
     boost_enabled=GetPrivateProfileIntW(L"input",L"brake_boost",1,ini.c_str())!=0;
     reset_controls();
@@ -149,6 +150,9 @@ static bool save_key(unsigned key,Menu action=Menu::Kickdown) {
        GetPrivateProfileIntW(L"commands",name,999,ini.c_str())!=key)return false;
     (clutch?clutch_key:kick_key)=key;
     return true;
+}
+static bool lever_key(unsigned key){
+    return key==VK_LSHIFT || key==VK_RSHIFT || key=='N';
 }
 static const char *conflict(unsigned key) {
     if(!key)return nullptr;
@@ -228,8 +232,7 @@ static const char *capture() {
         if(candidate && (!keyboard_binding.valid || !brake_binding.valid))
             return "Не найдены клавиши газа и тормоза";
         if(auto error=conflict(candidate))return error;
-        if(candidate && candidate==(menu==Menu::Clutch?kick_key:clutch_key))
-            return menu==Menu::Clutch?"Клавиша занята кикдауном":"Клавиша занята сцеплением";
+        if(menu==Menu::Clutch && lever_key(candidate))return "Клавиша занята выбором передачи";
         if(!save_key(candidate,menu))return "Ошибка записи INI";
     }else return nullptr;
     menu=Menu::Closed;
@@ -251,18 +254,27 @@ static void SCSAPIFUNC configuration(scs_event_t,const void *info,scs_context_t)
     auto cfg=static_cast<const scs_telemetry_configuration_t*>(info);
     if(!cfg || !cfg->id)return;
     if(!strcmp(cfg->id,SCS_TELEMETRY_CONFIG_controls)){
-        shifter=Shifter::Unknown;shifter_label="?";
+        shifter=Shifter::Unknown;shifter_label="?";h_mode=false;
         for(auto a=cfg->attributes;a && a->name;++a){
             if(strcmp(a->name,SCS_TELEMETRY_CONFIG_ATTRIBUTE_shifter_type) || a->value.type!=SCS_VALUE_TYPE_string)continue;
             const char *type=a->value.value_string.value;
             if(type && (!strcmp(type,SCS_SHIFTER_TYPE_automatic) || !strcmp(type,SCS_SHIFTER_TYPE_arcade))){
                 shifter=Shifter::Automatic;shifter_label="Авто";
             }else if(type && (!strcmp(type,SCS_SHIFTER_TYPE_manual) || !strcmp(type,SCS_SHIFTER_TYPE_hshifter))){
-                shifter=Shifter::Manual;shifter_label=!strcmp(type,SCS_SHIFTER_TYPE_manual)?"Секв":"H";
+                h_mode=!strcmp(type,SCS_SHIFTER_TYPE_hshifter);
+                shifter=Shifter::Manual;shifter_label=h_mode?"H":"Секв";
             }
             break;
         }
-    }else if(strcmp(cfg->id,"truck") && strcmp(cfg->id,"car"))return;
+    }else if(!strcmp(cfg->id,"truck") || !strcmp(cfg->id,"car")){
+        t56=roadtrip::viper_t56(cfg->attributes);
+        t56_actor=0;
+        strcpy(model_id,"?");
+        for(auto a=cfg->attributes;a && a->name;++a)
+            if(!strcmp(a->name,"id") && a->value.type==SCS_VALUE_TYPE_string && a->value.value_string.value)
+                snprintf(model_id,sizeof model_id,"%.63s",a->value.value_string.value);
+    }else return;
+    h_available=0;h_reason="waiting";
     leave_drive();reload_bindings=true;
 }
 static void SCSAPIFUNC activity(scs_event_t event,const void*,scs_context_t) {
@@ -307,13 +319,32 @@ static void update_outputs(ULONGLONG now) {
                      reliable && brake==0 && !stop_key && !conflict(kick_key);
     const bool power=controls.kickdown(shifter==Shifter::Automatic,held,gas,ready);
     const bool clutch_down=down(clutch_key);
-    const bool clutch=controls.clutch(shifter==Shifter::Manual,clutch_down,
-                                      power_device_registered && power_device_active && !conflict(clutch_key));
+    const bool candidate=h_mode && shifter==Shifter::Manual && t56 && h_hook_ready &&
+        clutch_key && power_device_registered && power_device_active &&
+        !conflict(clutch_key) && !lever_key(clutch_key);
+    auto actor=candidate?player_brake_owner():0;
+    if(actor && !t56_actor)t56_actor=actor;
+    const bool eligible=actor && actor==t56_actor && actor==h_available.load();
+    const bool clutch=controls.clutch(eligible,clutch_down,eligible);
+    if(!eligible)release_h();
+    else {
+        const bool up=down(VK_LSHIFT)||down(VK_RSHIFT);
+        const bool lower=down(VK_LCONTROL)||down(VK_RCONTROL);
+        const bool neutral=down('N');
+        lever.update(clutch,up,lower,neutral,speed_valid && std::fabs(speed)<.01f,engine_gear);
+        if(lever.engaged){
+            h_gear=lever.gear;h_until=now+250;h_owner=actor;
+        }
+    }
     power_axis_until=(power || clutch)?now+250:0;
     request=power?Power:clutch?Clutch:Idle;
+    const char *status=!h_mode?"other-mode":!t56?"vehicle-or-ratios":!h_hook_ready?"no-hook":
+        !candidate?"key-or-device":!actor?"no-player":t56_actor!=actor?"vehicle-changed":
+        !eligible?h_reason.load():lever.engaged?"virtual":"ready";
     clutch_report.sample(now,clutch_down,shifter_label,power_device_registered && power_device_active,
                          controls.clutch_armed,clutch,delivered[1],clutch_input,clutch_effective,
-                         engine_gear,engine_rpm,speed_valid?std::fabs(speed)*3.6f:-1.f);
+                         engine_gear,engine_rpm,speed_valid?std::fabs(speed)*3.6f:-1.f,
+                         status,lever.gear,h_applied.load(),h_mode?model_id:"-");
     bool ok;
     if(clutch_report.writer.take(ok) && !ok)log("Road Trip Shift: cannot write clutch-check.txt");
 }
@@ -408,6 +439,7 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
     ini=folder+L"\\road_trip_shift.ini";
     enabled=GetPrivateProfileIntW(L"plugin",L"enabled",1,ini.c_str())!=0;
     paused=true;last_shifter=shifter=Shifter::Unknown;selected_valid=false;shifter_label="?";check_until=0;
+    t56=h_mode=false;t56_actor=0;strcpy(model_id,"?");
     load_settings();init_input_paths(ini.c_str());
     auto subscribe=[&](scs_event_t e,scs_telemetry_event_callback_t fn){
         return api->register_for_event(e,fn,nullptr)==SCS_RESULT_ok;
@@ -433,7 +465,7 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
 extern "C" __declspec(dllexport) SCSAPI_VOID scs_telemetry_shutdown() {
     paused=true;leave_drive();clutch_report.close();binding_worker.stop(2000);
     if(!restore())log("Road Trip Shift: hook restore failed");
-    thunk_memory.reset();patched=brake_hook_ready=false;hud={};game_log=nullptr;
+    thunk_memory.reset();patched=brake_hook_ready=h_hook_ready=false;hud={};game_log=nullptr;
 }
 BOOL WINAPI DllMain(HINSTANCE module,DWORD event,LPVOID) {
     if(event==DLL_PROCESS_ATTACH){module_handle=module;DisableThreadLibraryCalls(module);}

@@ -53,7 +53,7 @@ struct ClutchReport {
         attempts.clear();held=false;after=0;
         header=std::string("Road Trip Shift ")+version+
             " | clutch check | -1 = no signal, ? = unavailable\n"
-            "ms event mode device armed request sdk input_pct effective_pct gear rpm kmh\n";
+            "ms event mode device armed request sdk input_pct effective_pct gear rpm kmh h_state lever applied model\n";
         publish();
         return true;
     }
@@ -68,7 +68,8 @@ struct ClutchReport {
         held=false;after=0;publish();
     }
     void sample(ULONGLONG now,bool pressed,const char *mode,bool active,bool armed,
-                bool requested,int sent,int input,int effective,int gear,float rpm,float speed){
+                bool requested,int sent,int input,int effective,int gear,float rpm,float speed,
+                const char *state,int lever,bool applied,const char *model){
         if(!file)return;
         const char *event=nullptr;
         if(pressed && !held){
@@ -86,9 +87,9 @@ struct ClutchReport {
         if(!event)return;
         char line[256];
         auto gear_text=gear==INT_MIN?std::string("?"):std::to_string(gear);
-        snprintf(line,sizeof line,"%llu %s %s %d %d %d %d %d %d %s %.0f %.1f\n",
+        snprintf(line,sizeof line,"%llu %s %s %d %d %d %d %d %d %s %.0f %.1f %s %d %d %s\n",
                  (unsigned long long)(now-start),event,mode,int(active),int(armed),
-                 int(requested),sent,input,effective,gear_text.c_str(),rpm,speed);
+                 int(requested),sent,input,effective,gear_text.c_str(),rpm,speed,state,lever,int(applied),model);
         attempts.back()+=line;
         publish();
     }

@@ -2,6 +2,7 @@
 #include "native_brake.h"
 #include "native_hud.h"
 #include "hook_memory.h"
+#include "native_h.h"
 static uintptr_t base;
 using Reader=float(*)(void*);
 static Reader original_reader;
@@ -49,6 +50,24 @@ static unsigned char *brake_reader_stub() {
     const auto target=(uintptr_t)&read_brake_intensity;
     std::memcpy(p+6,&target,sizeof target);
     p[14]=0xff;p[15]=0xe0;
+    return p;
+}
+// The replaced six-byte call returns AL. ESI is the validated H gear.
+// Pack both results in RAX, restoring ESI on return to the simulator.
+// Win64 reserves 32 bytes of home space and aligns before the nested call.
+static unsigned char *h_stub(){
+    unsigned char code[]={
+        0x8b,0xd6,                                 // mov edx,esi
+        0x4c,0x8b,0x80,0x88,0,0,0,                // mov r8,[rax+88h]
+        0x48,0x83,0xec,0x28,0x48,0xb8,           // sub rsp,40; mov rax,...
+        0,0,0,0,0,0,0,0,0xff,0xd0,              // call rax
+        0x48,0x83,0xc4,0x28,0x48,0x89,0xc6,     // add rsp,40; mov rsi,rax
+        0x48,0xc1,0xee,0x20,0xc3                 // shr rsi,32; ret
+    };
+    auto address=(uintptr_t)&h_decide;
+    memcpy(code+15,&address,sizeof address);
+    auto p=thunk_memory.take(sizeof code);
+    if(p)memcpy(p,code,sizeof code);
     return p;
 }
 static bool add_call(uint32_t rva,unsigned n,void *target) {
@@ -101,11 +120,15 @@ static bool install_hooks() {
     // Code still pointing at earlier stubs must not receive a second installation.
     if(applied){log("PREVIOUS HOOKS NOT RESTORED; no hooks");return false;}
     if(!thunk_memory.reset()){log("Cannot release unpublished stubs; no hooks");return false;}
+    h_hook_ready=false;h_available=0;
     patch_count=0; // SDK reinit: never overwrite an owned allocation
     base=(uintptr_t)GetModuleHandleW(nullptr);
     const bool gears_found=validate_sites(base);
     roadtrip::BrakeSites brake_sites;
     const bool brake_found=roadtrip::resolve_brake_sites(base,brake_sites);
+    uint32_t h_call=0,accessor=0;
+    const bool h_found=brake_found && roadtrip::resolve_h_site(base,h_call,accessor);
+    h_accessor=h_found?reinterpret_cast<AutoClutch>(base+accessor):nullptr;
     if(!gears_found)log("Gearbox instruction patterns missing or ambiguous");
     if(!brake_found)log("BRAKE_BOOST UNAVAILABLE reason=missing_or_ambiguous_signature");
     if(!gears_found && !brake_found)return false;
@@ -124,6 +147,7 @@ static bool install_hooks() {
         brake_game_root=base+brake_sites.game_root;
         if(!add_call(brake_sites.call,5,brake_reader_stub()))return false;
     }
+    const bool h_installed=h_found && add_call(h_call,6,h_stub());
     DWORD old;if(!VirtualProtect(thunks,thunk_memory.capacity,PAGE_EXECUTE_READ,&old))return false;
     FlushInstructionCache(GetCurrentProcess(),thunks,thunk_memory.capacity);
     HMODULE pinned=nullptr;
@@ -134,7 +158,8 @@ static bool install_hooks() {
         if(!write_code((void*)(base+p.rva),p.replacement,p.n)){bool restored=restore();log("PATCH FAILED; rollback=%d",restored);return false;}
     }
     prepared.keep=true;
-    brake_hook_ready=brake_found;
+    brake_hook_ready=brake_found;h_hook_ready=h_installed;
+    log("Road Trip Shift: T56 H adapter %s",h_hook_ready?"ready":"unavailable");
     log("HOOKS READY: %u sites resolved by instruction patterns; no version or EXE hash restriction",patch_count);
     if(brake_hook_ready)log("BRAKE_BOOST READY");
     return gears_found;
