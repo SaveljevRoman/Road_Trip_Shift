@@ -32,6 +32,56 @@ struct TestHud : NativeHud {
 #include "h-tests.h"
 
 static float stock_value(void *ptr){return *static_cast<float*>(ptr);}
+// Drive the actual keyboard, telemetry, owner and wheel-reader paths together.
+// The synthetic wheel has the same owner slot used by brake_reader_stub.
+static void test_brake_input(unsigned char *code,uintptr_t player){
+    unsigned char probe[]={
+        0x57,0x48,0x83,0xec,0x20,0x48,0x8b,0xfa, // save RDI, RDI = wheel
+        0xe8,0,0,0,0,0x48,0x83,0xc4,0x20,0x5f,0xc3
+    };
+    auto target=brake_reader_stub();assert(target);
+    int32_t rel=int32_t(target-(code+13));memcpy(probe+9,&rel,4);
+    memcpy(code,probe,sizeof probe);
+    auto wheel_value=(float(*)(float*,uintptr_t*))code;
+    uintptr_t wheel[]={0,0,player},other[]={0,0,player+8};
+    float stock=1.f;
+    original_brake_reader=stock_value;brake_hook_ready=true;
+    const auto key=MapVirtualKeyExW(0x1f,MAPVK_VSC_TO_VK_EX,GetKeyboardLayout(0));
+    assert(key && key<256 && foreground && brake_binding.valid && interval==300);
+    auto check=[&](uint64_t t,bool held,float axis,bool boosted){
+        pressed_keys[key]=held;
+        frame_start(0,nullptr,nullptr);
+        scs_value_t raw{};raw.type=SCS_VALUE_TYPE_float;raw.value_float.value=axis;
+        sample("",0,&raw,(void*)1);
+        update_outputs(t);
+        const float got=wheel_value(&stock,wheel);
+        assert(brake_actor.load()==(boosted?player:0));
+        assert(got==(boosted?brake_tenths.load()/10.f:stock));
+        assert(wheel_value(&stock,other)==stock && stock==1.f);
+        return got;
+    };
+    for(int value:{10,30}){
+        brake_tenths=value;
+        reset_controls();
+        check(0,false,0,false);
+        const float single=check(10,true,.1f,false);
+        for(unsigned t=20;t<=2010;t+=10)check(t,true,1,false);
+        check(2030,false,.7f,false);
+        check(2400,true,.2f,false);
+        check(2490,false,.1f,false);
+        const float twice=check(2590,true,.3f,true);
+        check(3690,true,1,true);
+        const float released=check(3700,false,.8f,false);
+        check(3800,false,0,false);
+        check(3850,true,.5f,false);check(3900,false,0,false);
+        check(4151,true,1,false); // 301 ms between presses
+        check(4200,false,0,false);
+        printf("PASS: wheel (stock %.1f, plugin %.1f) single %.1f, double %.1f, released %.1f\n",
+               stock,value/10.f,single,twice,released);
+    }
+    reset_controls();brake_hook_ready=false;brake_tenths=default_brake;
+}
+
 static void test_cruise() {
     // Synthesise a stock CMP followed by SETE. Never run the game image.
     auto page=(unsigned char*)VirtualAlloc(nullptr,4096,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);
@@ -153,6 +203,7 @@ static void test_cruise() {
         pressed_keys['V']=false;frame(false,false,false);
     }
     HBench bench((uintptr_t)actor);
+    test_brake_input(page+2600,(uintptr_t)actor);
     vehicle();configure("manual");bench.poll();frame(false,false,false);
     pressed_keys['V']=true;frame(false,false,false);pressed_keys['V']=false;
     configure("hshifter");
