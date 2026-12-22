@@ -322,10 +322,42 @@ static void test_viper_start(HBench &bench,unsigned w){
         update_outputs(now+300);poll();
         now+=300;
     };
-    // Check the emitted SDK axis, including its first and last sample.
-    // No pedal jump at Alt-up, with or without W and at different frame rates.
-    for(int gear:{2,3,4,5,6,1,-1})for(bool gas:{false,true})for(int dt:{8,16,33,50}){
-        setup(gear,2200,gear==-1?6.f:18.f,gas);
+    // Replay the fifth-gear release at the polling times in the .22 log.
+    // The old curve still requested 56% at +406 ms. Check throttle re-entry
+    // separately: no power override, pedal reset or extra wait when W returns.
+    for(bool reapply:{false,true}){
+        setup(5,4185,242.8f/3.6f,false);
+        assert(pedal==1);
+        pressed_keys[w]=reapply;
+        update_outputs(now+109);poll();assert(pedal>=.32f && pedal<=.36f);
+        update_outputs(now+188);poll();assert(pedal==0 && current()==Idle);
+        update_outputs(now+313);poll();assert(pedal==0);
+        update_outputs(now+406);poll();assert(pedal==0);
+        now+=406;
+    }
+    for(int gear:{1,2,3,4,5,6})for(bool gas:{false,true})for(int dt:{8,16,33,50}){
+        setup(gear,2200,18.f,gas);
+        assert(pedal==1);
+        float previous=pedal;
+        int ms=0;
+        while(pedal>0 && ms<1000){
+            ms+=dt;
+            update_outputs(now+ms);poll();
+            assert(pedal<=previous && previous-pedal<=.0084f*dt+.011f);
+            if(ms>=90 && ms<=100)assert(pedal>=.4f && pedal<=.51f);
+            if(ms>=150)assert(pedal<=.08f);
+            previous=pedal;
+        }
+        assert(ms>=172 && ms<=180+dt && pedal==0 && current()==Idle);
+        now+=ms;
+    }
+    // A confirmed rolling shift stays fast even when the car slows down.
+    // A low-speed start on first and reverse keep their own curves.
+    setup(2,2400,4.f);
+    speed=0;update_outputs(now+90);poll();assert(pedal==.5f);
+    update_outputs(now+180);poll();assert(pedal==0);now+=200;
+    for(int gear:{-1,2})for(bool gas:{false,true})for(int dt:{8,16,33,50}){
+        setup(gear,2200,gear==-1?6.f:0.f,gas);
         assert(pedal==1);
         float previous=pedal;
         int ms=0;
@@ -339,6 +371,7 @@ static void test_viper_start(HBench &bench,unsigned w){
         assert(ms>=600 && ms<=900 && pedal==0 && current()==Idle);
         now+=ms;
     }
+    puts("PASS: rolling 180 ms shift on gears 1-6, W re-entry, fifth-gear timings, standstill and reverse unchanged");
 
     // Persist launch frames independently from ordinary shifts. Logging
     // must not change the axis and must survive the next six road shifts.
@@ -497,10 +530,31 @@ static void test_viper_start(HBench &bench,unsigned w){
     pressed_keys[VK_LSHIFT]=true;update_outputs(now+50);poll();
     pressed_keys[VK_LSHIFT]=pressed_keys[VK_LMENU]=false;
     engine_gear=0;update_outputs(now+80);poll();assert(pedal==1);
-    engine_gear=3;update_outputs(now+140);poll();assert(pedal>.9f);
-    update_outputs(now+260);poll();assert(pedal>.6f && pedal<1);
+    update_outputs(now+140);poll();assert(pedal==1);
+    engine_gear=3;update_outputs(now+180);poll();assert(pedal==1);
+    update_outputs(now+270);poll();assert(pedal==.5f);
     pressed_keys[VK_LMENU]=true;update_outputs(now+280);poll();assert(pedal==1);
+    update_outputs(now+400);poll();assert(pedal==1);
+    now+=450;
+    // Downshift with W coming back just after clutch release.
+    setup(4,2400,25,false);
+    pressed_keys[VK_LMENU]=true;update_outputs(now+20);poll();
+    pressed_keys[VK_LCONTROL]=true;update_outputs(now+50);poll();
+    pressed_keys[VK_LCONTROL]=pressed_keys[VK_LMENU]=false;
+    engine_gear=3;update_outputs(now+80);poll();assert(pedal==1 && lever.gear==3);
+    pressed_keys[w]=true;update_outputs(now+130);poll();assert(pedal>=.8f && pedal<=.82f);
+    update_outputs(now+230);poll();assert(pedal<=.08f);
+    update_outputs(now+260);poll();assert(pedal==0);
     now+=300;
+    // Missing engagement feedback never holds the clutch indefinitely.
+    setup(3,2200,15);
+    pressed_keys[VK_LMENU]=true;update_outputs(now+20);poll();
+    pressed_keys[VK_LSHIFT]=true;update_outputs(now+50);poll();
+    pressed_keys[VK_LSHIFT]=pressed_keys[VK_LMENU]=false;
+    for(int ms:{80,180,330,340}){update_outputs(now+ms);poll();assert(pedal==1);}
+    update_outputs(now+430);poll();assert(pedal==.5f);
+    update_outputs(now+520);poll();assert(pedal==0);
+    now+=550;
     puts("PASS: T56 gears 1-6 and R with/without W, 8/16/33/50 ms frames, late gear confirmation and re-press");
     setup(1,2700,0);power_axis_until=0;poll();assert(pedal==0);
     setup(1,2700,0);power_input_activity(0,nullptr);poll();assert(pedal==0);

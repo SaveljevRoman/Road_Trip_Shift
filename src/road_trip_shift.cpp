@@ -16,7 +16,7 @@
 #include "clutch_report.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.4.23 experimental";
+static constexpr auto VERSION="0.4.24 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -412,7 +412,7 @@ static void update_outputs(ULONGLONG now) {
         !candidate?"key-or-device":!actor?"no-player":t56_actor!=actor?"vehicle-changed":
         !eligible?h_reason.load():!controls.clutch_armed?"release-key":
         lever.trying?(lever.offer(engine_gear)?"matching":"unload"):
-        target && !clutch?(controls.release.launch?"launch":"release"):lever.engaged?"virtual":"ready";
+        target && !clutch?(controls.release.launch?"launch":controls.release.phase):lever.engaged?"virtual":"ready";
     clutch_report.sample(now,clutch_down,shifter_label,power_device_registered && power_device_active,
                          controls.clutch_armed,clutch,delivered[1],clutch_input,clutch_effective,
                          engine_gear,engine_rpm,speed_valid?std::fabs(speed)*3.6f:-1.f,

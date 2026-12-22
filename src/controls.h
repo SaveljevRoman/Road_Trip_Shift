@@ -36,6 +36,8 @@ struct DoubleBrake {
 // Only the pedal signal changes. A new press always cancels the release.
 constexpr int min_launch_ms=650,default_launch_ms=950,max_launch_ms=1500,launch_step_ms=50;
 struct ClutchRelease {
+    enum class Shift {None,Waiting,Returning};
+    Shift shift=Shift::None;
     bool held=false,launch=false;
     int gear=0;
     float progress=0,last_rpm=-1,falling=0;
@@ -55,6 +57,10 @@ struct ClutchRelease {
             phase="release";
             gear=selected;start=last=now;
             launch=(gear==1 || gear==-1) && speed_mps>=0 && speed_mps<5;
+            // Choose once at button-up. Neither W nor a speed change should
+            // restart the release or turn a launch into a rolling shift.
+            if(gear>0 && !launch && speed_mps>=.01f)
+                shift=actual==gear?Shift::Returning:Shift::Waiting;
         }
         // A bare lever tap during return travel must not drop the pedal.
         // Keep the original curve until completion, re-press or a reset.
@@ -62,6 +68,21 @@ struct ClutchRelease {
             *this={};return 0;
         }
         const auto elapsed=now-start;
+        if(shift==Shift::Waiting){
+            last=now;
+            if(actual!=gear && elapsed<260){phase="wait-gear";return 100;}
+            shift=Shift::Returning;
+        }
+        if(shift==Shift::Returning){
+            // Pass through the free travel and bite in one continuous stroke.
+            // Start the stroke on confirmation even if the SDK was late.
+            constexpr float shift_ms=180.f;
+            progress+=float(now-last)/shift_ms;
+            last=now;phase="shift";
+            const int axis=progress<1.f?int(100.5f-100.f*ease(progress)):0;
+            if(!axis)*this={};
+            return axis;
+        }
         if(launch && gear==1){
             if(actual!=1 && elapsed<180){
                 last=now;phase="wait-gear";return 100;
