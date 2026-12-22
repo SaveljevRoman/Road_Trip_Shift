@@ -219,6 +219,48 @@ static void test_cruise() {
     inspect("hshifter",true,100,100,"H  Кл 1  Запр 1  SDK 1  Вход 100%  Факт 100%");
     inspect("manual",false,-1,-1,"Секв  Кл 0  Запр 0  SDK 0  Вход ?  Факт ?");
     puts("PASS: separate clutch key, request, SDK event, input, effective and missing values; timeout");
+    wchar_t folder[MAX_PATH],name[MAX_PATH];
+    assert(GetTempPathW(MAX_PATH,folder) && GetTempFileNameW(folder,L"rts",0,name));
+    assert(clutch_report.open(name,"stand"));
+    auto wait_for=[&](const char *needle){
+        for(int i=0;i<200;i++){
+            if(read_input_file(name).find(needle)!=std::string::npos)return;
+            Sleep(10);
+        }
+        assert(false && "report not published while running");
+    };
+    wait_for("stand");
+    assert(read_input_file(name).find("down")==std::string::npos);
+    for(int i=0;i<7;i++){
+        inspect(i?"automatic":"hshifter",true,0,100,i?
+            "Авто  Кл 1  Запр 0  SDK 0  Вход 0%  Факт 100%":
+            "H  Кл 1  Запр 1  SDK 1  Вход 0%  Факт 100%");
+        update_outputs(GetTickCount64()+500);
+    }
+    wait_for("hold Авто 1 0 0 0 0 100");
+    inspect("manual",true,100,0,"Секв  Кл 1  Запр 1  SDK 1  Вход 100%  Факт 0%");
+    scs_value_t raw{};raw.type=SCS_VALUE_TYPE_s32;raw.value_s32.value=2;
+    sample("",0,&raw,(void*)4);
+    raw.type=SCS_VALUE_TYPE_float;raw.value_float.value=1500;
+    sample("",0,&raw,(void*)5);
+    raw.value_float.value=2;
+    sample("",0,&raw,nullptr);
+    auto now=GetTickCount64();
+    for(auto offset:{150,500,1000,2000,3000})update_outputs(now+offset);
+    wait_for("hold Секв 1 1 1 1 100 0 2 1500 7.2");
+    pressed_keys[VK_LMENU]=false;
+    update_outputs(now+3100);
+    while(power_input_event(&out,0,nullptr)==SCS_RESULT_ok){}
+    frame_start(0,nullptr,nullptr);
+    update_outputs(now+3400);
+    clutch_report.close();
+    auto report=read_input_file(name);
+    assert(report.find("released Секв 1 1 0 0 -1 -1 ?")!=std::string::npos);
+    assert(report.find("down H")==std::string::npos);
+    size_t count=0;
+    for(auto pos=report.find("down ");pos!=std::string::npos;pos=report.find("down ",pos+1))++count;
+    assert(count==6 && DeleteFileW(name));
+    puts("PASS: live clutch file, automatic suppression, manual SDK/input/effective mismatch, release, last six attempts");
     clutch_key=0;
     puts("PASS: clutch press/hold/release, shifter transitions, pause, focus, disconnect, simultaneous inputs and axis order");
     assert(restore());

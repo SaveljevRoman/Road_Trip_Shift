@@ -13,9 +13,10 @@
 #include "scssdk_input.h"
 #include "common/scssdk_telemetry_common_configs.h"
 #include "controls.h"
+#include "clutch_report.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.4.17 experimental";
+static constexpr auto VERSION="0.4.18 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -52,7 +53,10 @@ enum class Menu {Closed,Home,Kickdown,Brake,Clutch};
 static Menu menu=Menu::Closed;
 static int draft_brake=default_brake;
 static int delivered[2]={-1,-1};
-// Temporary on-screen check. No file, no history, no control output.
+// The optional display and automatic clutch report never drive the controls.
+static roadtrip::ClutchReport clutch_report;
+static int engine_gear=INT_MIN;
+static float engine_rpm=-1;
 static ULONGLONG check_until,check_next;
 static int clutch_input=-1,clutch_effective=-1;
 static roadtrip::Controls controls;
@@ -96,6 +100,7 @@ static void show_program() {
     else show(std::fabs(selected)<0.001f?"КПП: адаптация выкл.":"КПП: другой режим");
 }
 static void reset_controls() {
+    clutch_report.cancel();
     request=Idle;power_axis_until=0;
     brake_actor=0;controls={};
 }
@@ -268,12 +273,18 @@ static void SCSAPIFUNC frame_start(scs_event_t,const void *info,scs_context_t) {
     auto start=static_cast<const scs_telemetry_frame_start_t*>(info);
     if(start && (start->flags&SCS_TELEMETRY_FRAME_START_FLAG_timer_restart))leave_drive();
     speed_valid=brake_sample=false;clutch_input=clutch_effective=-1;
+    engine_gear=INT_MIN;engine_rpm=-1;
 }
 static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_context_t context) {
+    if((intptr_t)context==4){
+        if(v && v->type==SCS_VALUE_TYPE_s32)engine_gear=v->value_s32.value;
+        return;
+    }
     if(!v || v->type!=SCS_VALUE_TYPE_float || !std::isfinite(v->value_float.value))return;
     float value=v->value_float.value;
     switch((intptr_t)context){
         case 0:speed=value;speed_valid=true;break;
+        case 5:engine_rpm=value;break;
         case 1:brake=value;brake_sample=value>=0 && value<=1;break;
         case 2:case 3:
             if(value>=0 && value<=1)
@@ -295,10 +306,16 @@ static void update_outputs(ULONGLONG now) {
     const bool ready=patched && selected_valid && power_device_registered && power_device_active &&
                      reliable && brake==0 && !stop_key && !conflict(kick_key);
     const bool power=controls.kickdown(shifter==Shifter::Automatic,held,gas,ready);
-    const bool clutch=controls.clutch(shifter==Shifter::Manual,down(clutch_key),
+    const bool clutch_down=down(clutch_key);
+    const bool clutch=controls.clutch(shifter==Shifter::Manual,clutch_down,
                                       power_device_registered && power_device_active && !conflict(clutch_key));
     power_axis_until=(power || clutch)?now+250:0;
     request=power?Power:clutch?Clutch:Idle;
+    clutch_report.sample(now,clutch_down,shifter_label,power_device_registered && power_device_active,
+                         controls.clutch_armed,clutch,delivered[1],clutch_input,clutch_effective,
+                         engine_gear,engine_rpm,speed_valid?std::fabs(speed)*3.6f:-1.f);
+    bool ok;
+    if(clutch_report.writer.take(ok) && !ok)log("Road Trip Shift: cannot write clutch-check.txt");
 }
 static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
     DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
@@ -399,12 +416,14 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
        !subscribe(SCS_TELEMETRY_EVENT_started,activity) || !subscribe(SCS_TELEMETRY_EVENT_paused,activity) ||
        !subscribe(SCS_TELEMETRY_EVENT_frame_start,frame_start) || !subscribe(SCS_TELEMETRY_EVENT_frame_end,frame_end))
         return SCS_RESULT_generic_error;
-    const char *names[]={"truck.speed","truck.input.brake","truck.input.clutch","truck.effective.clutch"};
-    for(int i=0;i<4;i++){
+    const char *names[]={"truck.speed","truck.input.brake","truck.input.clutch","truck.effective.clutch",
+                         "truck.engine.gear","truck.engine.rpm"};
+    for(int i=0;i<6;i++){
         auto flags=SCS_TELEMETRY_CHANNEL_FLAG_each_frame|SCS_TELEMETRY_CHANNEL_FLAG_no_value;
-        if(api->register_for_channel(names[i],SCS_U32_NIL,SCS_VALUE_TYPE_float,flags,sample,(void*)(intptr_t)i)!=SCS_RESULT_ok)
+        if(api->register_for_channel(names[i],SCS_U32_NIL,i==4?SCS_VALUE_TYPE_s32:SCS_VALUE_TYPE_float,flags,sample,(void*)(intptr_t)i)!=SCS_RESULT_ok)
             log("Unavailable: %s",names[i]);
     }
+    if(!clutch_report.open(folder+L"\\clutch-check.txt",VERSION))log("Clutch report worker unavailable");
     if(!binding_worker.start(binding_source,load_keyboard_binding))log("Cannot read ATS keys");
     hud.initialize((uintptr_t)GetModuleHandleW(nullptr));
     patched=install_hooks();
@@ -412,7 +431,7 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
     return SCS_RESULT_ok;
 }
 extern "C" __declspec(dllexport) SCSAPI_VOID scs_telemetry_shutdown() {
-    paused=true;leave_drive();binding_worker.stop(2000);
+    paused=true;leave_drive();clutch_report.close();binding_worker.stop(2000);
     if(!restore())log("Road Trip Shift: hook restore failed");
     thunk_memory.reset();patched=brake_hook_ready=false;hud={};game_log=nullptr;
 }
