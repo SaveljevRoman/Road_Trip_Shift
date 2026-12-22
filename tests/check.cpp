@@ -54,13 +54,13 @@ static void test_cruise() {
     original_reader=stock_value;adaptive_var=&selected;
     patched=enabled=power_device_registered=true;
     power_input_activity(1,nullptr);
-    automatic=true;paused=false;kick_key=VK_LMENU;
+    shifter=Shifter::Automatic;paused=false;kick_key=VK_LMENU;
     keyboard_binding={{0x11},true};brake_binding={{0x1f},true};
     const auto layout=GetKeyboardLayout(0);
     const unsigned w=MapVirtualKeyExW(0x11,MAPVK_VSC_TO_VK_EX,layout);
     assert(w && w<256);
-    int axis=-1;
-    auto frame=[&](bool gas,bool alt,bool expect,bool stop=false) {
+    int axis=-1,pedal=-1;
+    auto frame=[&](bool gas,bool alt,bool expect,bool stop=false,bool clutch=false) {
         pressed_keys[w]=gas;pressed_keys[VK_LMENU]=alt;
         frame_start(0,nullptr,nullptr);
         brake_sample=speed_valid=true;brake=stop?1:0;speed=20;
@@ -73,11 +73,12 @@ static void test_cruise() {
         while(power_input_event(&event,0,nullptr)==SCS_RESULT_ok){
             assert(++count<=2);
             if(!event.input_index)axis=(int)event.value_float.value;
-            else assert(false);
+            else {assert(event.input_index==1);pedal=(int)event.value_float.value;}
+            assert(axis!=1 || pedal!=1);
         }
-        assert(axis==int(expect) && count<=1);
+        assert(axis==int(expect) && pedal==int(clutch));
         assert(read_mode(&selected)==(expect?roadtrip::high_power:selected));
-        assert(current()==(expect?Power:Idle));
+        assert(current()==(expect?Power:clutch?Clutch:Idle));
         for(auto probe:probes) {
             actor[0x204]=0;assert(probe(actor)==1);
             actor[0x204]=1;assert(probe(actor)==int(expect));
@@ -107,6 +108,63 @@ static void test_cruise() {
     }
     assert(hud.messages==5); // two selected program changes and three F8 previews
     puts("PASS: silent kickdown and release, program changes and settings preview still visible");
+    auto configure=[](const char *type){
+        scs_named_value_t attrs[2]{};
+        attrs[0].name=SCS_TELEMETRY_CONFIG_ATTRIBUTE_shifter_type;
+        attrs[0].value.type=SCS_VALUE_TYPE_string;
+        attrs[0].value.value_string.value=type;
+        scs_telemetry_configuration_t cfg{SCS_TELEMETRY_CONFIG_controls,attrs};
+        configuration(SCS_TELEMETRY_EVENT_configuration,&cfg,nullptr);
+        assert(current()==Idle);
+    };
+    selected=roadtrip::economy_mode;
+    clutch_key='V';
+    for(auto type:{"manual","hshifter"}){
+        configure(type);
+        frame(false,false,false);
+        pressed_keys['V']=true;
+        frame(false,false,false,false,true);
+        frame(true,true,false,false,true); // kickdown key inert in manual
+        frame(false,false,false,true,true);
+        pressed_keys['V']=false;frame(false,false,false);
+        pressed_keys['V']=true;frame(false,false,false,false,true);
+        focused=false;frame(false,false,false);
+        focused=true;frame(false,false,false);
+        pressed_keys['V']=false;frame(false,false,false);
+        pressed_keys['V']=true;frame(false,false,false,false,true);
+        activity(SCS_TELEMETRY_EVENT_paused,nullptr,nullptr);frame(false,false,false);
+        activity(SCS_TELEMETRY_EVENT_started,nullptr,nullptr);frame(false,false,false);
+        pressed_keys['V']=false;frame(false,false,false);
+        pressed_keys['V']=true;frame(false,false,false,false,true);
+        power_input_activity(0,nullptr);frame(false,false,false);
+        power_input_activity(1,nullptr);frame(false,false,false);
+        pressed_keys['V']=false;frame(false,false,false);
+        pressed_keys['V']=true;frame(false,false,false,false,true);
+        configure("automatic");frame(false,false,false);
+        configure(type);frame(false,false,false); // still held
+        pressed_keys['V']=false;frame(false,false,false);
+    }
+    for(auto type:{"automatic","arcade","unknown"}){
+        configure(type);frame(false,false,false);
+        const bool power=strcmp(type,"unknown")!=0;
+        pressed_keys['V']=true;frame(false,false,false);
+        frame(true,true,power);
+        pressed_keys['V']=false;frame(true,true,power);
+        frame(false,false,false);
+    }
+    // A mode change may happen between two SDK polls.
+    configure("manual");frame(false,false,false);
+    pressed_keys['V']=true;frame(false,false,false,false,true);
+    configure("automatic");update_outputs(GetTickCount64());
+    pressed_keys[w]=pressed_keys[VK_LMENU]=true;
+    update_outputs(GetTickCount64());
+    scs_input_event_t out{};
+    assert(power_input_event(&out,0,nullptr)==SCS_RESULT_ok && out.input_index==1 && out.value_float.value==0);
+    assert(power_input_event(&out,0,nullptr)==SCS_RESULT_ok && out.input_index==0 && out.value_float.value==1);
+    assert(power_input_event(&out,0,nullptr)==SCS_RESULT_not_found);
+    pressed_keys[w]=pressed_keys[VK_LMENU]=pressed_keys['V']=false;
+    clutch_key=0;
+    puts("PASS: clutch press/hold/release, shifter transitions, pause, focus, disconnect, simultaneous inputs and axis order");
     assert(restore());
     for(unsigned i=0;i<3;i++)assert(!memcmp(page+patches[i].rva,variants[i],7));
     assert(thunk_memory.reset());
@@ -115,7 +173,8 @@ static void test_cruise() {
     puts("PASS: W + Alt, double W then Alt, brake, release, pause, expiry, full SDK axis, High Power, 3 cruise comparisons and restoration");
 }
 static scs_result_t SCSAPIFUNC verify_device(const scs_input_device_t *device){
-    assert(device->type==SCS_INPUT_DEVICE_TYPE_semantical && device->input_count==1);
+    assert(device->type==SCS_INPUT_DEVICE_TYPE_semantical && device->input_count==2);
+    assert(!strcmp(device->inputs[1].name,"clutch") && device->inputs[1].value_type==SCS_VALUE_TYPE_float);
     assert(!strcmp(device->inputs[0].name,"aforward") && device->inputs[0].value_type==SCS_VALUE_TYPE_float);
     return SCS_RESULT_ok;
 }
@@ -158,7 +217,7 @@ int wmain(int argc,wchar_t **argv) {
     assert(GetTempPathW(MAX_PATH,path) && GetTempFileNameW(path,L"rts",0,name));
     ini=name;
     assert(WritePrivateProfileStringW(L"input",L"power_modifier_vk",L"164",name));
-    load_settings();assert(!kick_key);
+    load_settings();assert(!kick_key && !clutch_key);
     assert(save_key(VK_LMENU));load_settings();assert(kick_key==VK_LMENU);
     assert(save_key(VK_RMENU));load_settings();assert(kick_key==VK_RMENU);
     assert(save_key(0));load_settings();assert(!kick_key);
@@ -175,6 +234,16 @@ int wmain(int argc,wchar_t **argv) {
     tap('1');tap(VK_LMENU);assert(kick_key==VK_LMENU && menu==Menu::Closed);
     menu=Menu::Home;tap('1');tap(VK_ESCAPE);
     assert(menu==Menu::Closed && kick_key==VK_LMENU);
+    menu=Menu::Home;tap('3');assert(menu==Menu::Clutch);
+    tap(VK_LMENU);assert(menu==Menu::Clutch && !clutch_key);
+    tap('S');tap('W');assert(menu==Menu::Clutch && !clutch_key);
+    tap('V');load_settings();assert(clutch_key=='V' && kick_key==VK_LMENU);
+    menu=Menu::Home;tap('1');tap('V');assert(menu==Menu::Kickdown && kick_key==VK_LMENU);
+    tap(VK_ESCAPE);
+    menu=Menu::Home;tap('3');tap(VK_ESCAPE);assert(clutch_key=='V');
+    menu=Menu::Home;tap('3');tap('B');load_settings();assert(clutch_key=='B');
+    menu=Menu::Home;tap('3');tap(VK_DELETE);load_settings();assert(!clutch_key && kick_key==VK_LMENU);
+    puts("PASS: clutch assignment, conflicts, cancel, change, clear and persistence");
     assert(brake_tenths==20);
     menu=Menu::Home;tap('2');
     assert(menu==Menu::Brake && settings_text("").find("2.0")!=std::string::npos);

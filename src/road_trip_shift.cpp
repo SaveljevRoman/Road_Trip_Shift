@@ -15,7 +15,7 @@
 #include "controls.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.4.13 experimental";
+static constexpr auto VERSION="0.4.14 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -25,8 +25,10 @@ static void log(const char *fmt,...) {
     game_log(SCS_LOG_TYPE_message,line);
 }
 
-// One request drives both the SDK axis and the native mode reader.
-enum Request : unsigned char {Idle,Power};
+// Power alone overrides the native program. Clutch only feeds the SDK.
+enum Request : unsigned char {Idle,Power,Clutch};
+enum class Shifter {Unknown,Automatic,Manual};
+static Shifter shifter=Shifter::Unknown;
 static std::atomic<Request> request{Idle};
 static std::atomic<bool> power_device_active{};
 static std::atomic<ULONGLONG> power_axis_until{};
@@ -42,12 +44,12 @@ static roadtrip::NativeHud hud;
 static uintptr_t shown;
 static ULONGLONG hide_at;
 static std::wstring ini;
-static unsigned kick_key,interval=300;
-static bool boost_enabled=true,automatic,waiting;
-enum class Menu {Closed,Home,Kickdown,Brake};
+static unsigned kick_key,clutch_key,interval=300;
+static bool boost_enabled=true,waiting;
+enum class Menu {Closed,Home,Kickdown,Brake,Clutch};
 static Menu menu=Menu::Closed;
 static int draft_brake=default_brake;
-static int delivered=-1;
+static int delivered[2]={-1,-1};
 static roadtrip::Controls controls;
 static float speed,brake,selected;
 static bool speed_valid,brake_sample,selected_valid;
@@ -107,14 +109,18 @@ static void load_settings() {
     // Older modifiers and unrelated sections never supply a key.
     kick_key=GetPrivateProfileIntW(L"commands",L"kickdown_vk",0,ini.c_str());
     if(kick_key>254)kick_key=0;
+    clutch_key=GetPrivateProfileIntW(L"commands",L"clutch_vk",0,ini.c_str());
+    if(clutch_key>254 || clutch_key==kick_key)clutch_key=0;
     interval=std::clamp(GetPrivateProfileIntW(L"input",L"double_tap_ms",300,ini.c_str()),100u,700u);
     boost_enabled=GetPrivateProfileIntW(L"input",L"brake_boost",1,ini.c_str())!=0;
     reset_controls();
 }
-static bool save_key(unsigned key) {
-    if(!WritePrivateProfileStringW(L"commands",L"kickdown_vk",std::to_wstring(key).c_str(),ini.c_str()) ||
-       GetPrivateProfileIntW(L"commands",L"kickdown_vk",999,ini.c_str())!=key)return false;
-    kick_key=key;
+static bool save_key(unsigned key,Menu action=Menu::Kickdown) {
+    const bool clutch=action==Menu::Clutch;
+    auto name=clutch?L"clutch_vk":L"kickdown_vk";
+    if(!WritePrivateProfileStringW(L"commands",name,std::to_wstring(key).c_str(),ini.c_str()) ||
+       GetPrivateProfileIntW(L"commands",name,999,ini.c_str())!=key)return false;
+    (clutch?clutch_key:kick_key)=key;
     return true;
 }
 static const char *conflict(unsigned key) {
@@ -133,14 +139,17 @@ static std::string settings_text(const char *hint) {
     const int value=menu==Menu::Brake?draft_brake:brake_tenths.load();
     const auto intensity=std::to_string(value/10)+"."+std::to_string(value%10);
     const auto key=kick_key?label(kick_key):std::string("—");
+    const auto clutch=clutch_key?label(clutch_key):std::string("—");
     const char *state=!boost_enabled?" (выкл.)":!brake_hook_ready?" (недоступен)":"";
     if(menu!=Menu::Closed && *hint && menu!=Menu::Home)return hint;
     if(menu==Menu::Brake)
         return "Тормоз ["+intensity+"]"+state+"  -/+  Enter: OK  Backspace: 2.0  Esc";
     if(menu==Menu::Kickdown)return "Кикдаун ["+key+"]  Новая клавиша / Del / Esc";
+    if(menu==Menu::Clutch)return "Сцепление ["+clutch+"]  Новая клавиша / Del / Esc";
     const auto prefix=menu==Menu::Home?"1 Кикдаун [":"Кикдаун [";
     const auto middle=menu==Menu::Home?"]   2 Тормоз [":"]   Тормоз [";
-    return prefix+key+middle+intensity+"]"+state+"  "+hint;
+    const auto last=menu==Menu::Home?"  3 Сцепление [":"  Сцепление [";
+    return prefix+key+middle+intensity+"]"+state+last+clutch+"]  "+hint;
 }
 static void show_settings(const char *hint) {
     if(!show(settings_text(hint).c_str(),menu!=Menu::Closed)){
@@ -162,6 +171,7 @@ static const char *capture() {
     if(candidate==VK_ESCAPE){menu=Menu::Closed;return "Отмена";}
     if(menu==Menu::Home){
         if(candidate=='1')menu=Menu::Kickdown;
+        else if(candidate=='3')menu=Menu::Clutch;
         else if(candidate=='2'){draft_brake=brake_tenths.load();menu=Menu::Brake;}
         else return nullptr;
         return "";
@@ -178,12 +188,14 @@ static const char *capture() {
                 break;
             default:return nullptr;
         }
-    }else if(menu==Menu::Kickdown){
+    }else if(menu==Menu::Kickdown || menu==Menu::Clutch){
         if(candidate==VK_DELETE)candidate=0;
         if(candidate && (!keyboard_binding.valid || !brake_binding.valid))
             return "Не найдены клавиши газа и тормоза";
         if(auto error=conflict(candidate))return error;
-        if(!save_key(candidate))return "Ошибка записи INI";
+        if(candidate && candidate==(menu==Menu::Clutch?kick_key:clutch_key))
+            return menu==Menu::Clutch?"Клавиша занята кикдауном":"Клавиша занята сцеплением";
+        if(!save_key(candidate,menu))return "Ошибка записи INI";
     }else return nullptr;
     menu=Menu::Closed;
     return "Сохранено";
@@ -204,11 +216,14 @@ static void SCSAPIFUNC configuration(scs_event_t,const void *info,scs_context_t)
     auto cfg=static_cast<const scs_telemetry_configuration_t*>(info);
     if(!cfg || !cfg->id)return;
     if(!strcmp(cfg->id,SCS_TELEMETRY_CONFIG_controls)){
-        automatic=false;
+        shifter=Shifter::Unknown;
         for(auto a=cfg->attributes;a && a->name;++a){
             if(strcmp(a->name,SCS_TELEMETRY_CONFIG_ATTRIBUTE_shifter_type) || a->value.type!=SCS_VALUE_TYPE_string)continue;
             const char *type=a->value.value_string.value;
-            automatic=type && (!strcmp(type,SCS_SHIFTER_TYPE_automatic) || !strcmp(type,SCS_SHIFTER_TYPE_arcade));
+            if(type && (!strcmp(type,SCS_SHIFTER_TYPE_automatic) || !strcmp(type,SCS_SHIFTER_TYPE_arcade)))
+                shifter=Shifter::Automatic;
+            else if(type && (!strcmp(type,SCS_SHIFTER_TYPE_manual) || !strcmp(type,SCS_SHIFTER_TYPE_hshifter)))
+                shifter=Shifter::Manual;
             break;
         }
     }else if(strcmp(cfg->id,"truck") && strcmp(cfg->id,"car"))return;
@@ -244,9 +259,11 @@ static void update_outputs(ULONGLONG now) {
     const bool gas=keyboard_action_held(keyboard_binding);
     const bool ready=patched && selected_valid && power_device_registered && power_device_active &&
                      reliable && brake==0 && !stop_key && !conflict(kick_key);
-    const bool power=controls.kickdown(automatic,held,gas,ready);
-    power_axis_until=power?now+250:0;
-    request=power?Power:Idle;
+    const bool power=controls.kickdown(shifter==Shifter::Automatic,held,gas,ready);
+    const bool clutch=controls.clutch(shifter==Shifter::Manual,down(clutch_key),
+                                      power_device_registered && power_device_active && !conflict(clutch_key));
+    power_axis_until=(power || clutch)?now+250:0;
+    request=power?Power:clutch?Clutch:Idle;
 }
 static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
     DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
@@ -284,22 +301,32 @@ static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
 }
 
 static void SCSAPIFUNC power_input_activity(scs_u8_t active,scs_context_t) {
-    power_device_active=active!=0;delivered=-1;reset_controls();
+    power_device_active=active!=0;delivered[0]=delivered[1]=-1;reset_controls();
 }
 static scs_result_t SCSAPIFUNC power_input_event(scs_input_event_t *event,scs_u32_t flags,scs_context_t) {
     if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation)power_input_activity(1,nullptr);
-    int target=current()==Power;
-    if(target==delivered)return SCS_RESULT_not_found;
-    delivered=target;event->input_index=0;event->value_float.value=float(target);
-    return SCS_RESULT_ok;
+    // ATS polls until not_found. Release the old axis before raising the other.
+    const auto state=current();
+    const int target[2]={state==Power,state==Clutch};
+    for(int value:{0,1}){
+        for(int i=0;i<2;++i){
+            if(target[i]!=value || delivered[i]==value)continue;
+            delivered[i]=value;event->input_index=i;event->value_float.value=float(value);
+            return SCS_RESULT_ok;
+        }
+    }
+    return SCS_RESULT_not_found;
 }
 extern "C" __declspec(dllexport) SCSAPI_RESULT scs_input_init(scs_u32_t version,const scs_input_init_params_t *params) {
     if(!params || version!=SCS_INPUT_VERSION_1_00)return SCS_RESULT_unsupported;
     auto api=static_cast<const scs_input_init_params_v100_t*>(params);
     if(!api->common.game_id || strcmp(api->common.game_id,"ats") || !api->register_device)return SCS_RESULT_unsupported;
-    static const scs_input_device_input_t throttle_axis={"aforward","Kickdown",SCS_VALUE_TYPE_float,0};
+    static const scs_input_device_input_t axes[]={
+        {"aforward","Kickdown",SCS_VALUE_TYPE_float,0},
+        {"clutch","Clutch",SCS_VALUE_TYPE_float,0}
+    };
     static const scs_input_device_t device={"road_trip_shift","Road Trip Shift",SCS_INPUT_DEVICE_TYPE_semantical,
-        1,&throttle_axis,nullptr,power_input_activity,power_input_event};
+        2,axes,nullptr,power_input_activity,power_input_event};
     power_input_activity(0,nullptr);
     auto result=api->register_device(&device);
     power_device_registered=result==SCS_RESULT_ok;
@@ -321,7 +348,7 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
     folder+=L"road_trip_shift";CreateDirectoryW(folder.c_str(),nullptr);
     ini=folder+L"\\road_trip_shift.ini";
     enabled=GetPrivateProfileIntW(L"plugin",L"enabled",1,ini.c_str())!=0;
-    paused=true;automatic=selected_valid=false;
+    paused=true;shifter=Shifter::Unknown;selected_valid=false;
     load_settings();init_input_paths(ini.c_str());
     auto subscribe=[&](scs_event_t e,scs_telemetry_event_callback_t fn){
         return api->register_for_event(e,fn,nullptr)==SCS_RESULT_ok;

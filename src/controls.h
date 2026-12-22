@@ -32,7 +32,12 @@ struct DoubleBrake {
 
 struct Controls {
     DoubleBrake brake;
-    bool armed=false;
+    bool armed=false,clutch_armed=false;
+    bool clutch(bool manual,bool held,bool valid){
+        if(!manual || !valid){clutch_armed=false;return false;}
+        if(!held)clutch_armed=true;
+        return held && clutch_armed;
+    }
     bool kickdown(bool automatic,bool modifier,bool gas,bool valid){
         if(!automatic){armed=false;return false;}
         if(!modifier)armed=true;
