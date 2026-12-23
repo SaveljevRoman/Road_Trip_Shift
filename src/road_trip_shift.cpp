@@ -13,6 +13,7 @@
 #include "scssdk_input.h"
 #include "common/scssdk_telemetry_common_configs.h"
 #include "controls.h"
+#include "cruise.h"
 #include "clutch_report.h"
 #include "ats/keyboard_binding.h"
 
@@ -27,7 +28,7 @@ static void log(const char *fmt,...) {
 }
 
 // Power alone overrides the native program. H gear selection and clutch are gated separately.
-enum Request : unsigned char {Idle,Power,Clutch};
+enum Request : unsigned char {Idle,Power,Clutch,Cruise};
 enum class Shifter {Unknown,Automatic,Manual};
 static Shifter shifter=Shifter::Unknown;
 static const char *shifter_label="?";
@@ -66,6 +67,14 @@ static float engine_rpm=-1;
 static ULONGLONG check_until,check_next;
 static int clutch_input=-1,clutch_effective=-1;
 static roadtrip::Controls controls;
+static roadtrip::Drivetrain drivetrain;
+static roadtrip::CruiseLogic cruise;
+struct CruiseInputs {
+    float target=-1,effective_brake=-1;
+    int motor=-1,retarder=-1;
+};
+static CruiseInputs cruise_inputs;
+static bool motor_registered,retarder_registered,hints_available;
 static float speed,brake,selected;
 static bool speed_valid,brake_sample,selected_valid;
 struct Shortcuts {
@@ -132,7 +141,7 @@ static void show_program() {
 static void reset_controls() {
     clutch_report.cancel();launch_report.cancel();release_h();
     request=Idle;power_axis_until=0;clutch_target=0;start_target=0;
-    brake_actor=0;controls={};
+    brake_actor=0;controls={};cruise={};drivetrain.candidate=0;
 }
 static void leave_drive() {
     reset_controls();
@@ -335,6 +344,7 @@ static void SCSAPIFUNC configuration(scs_event_t,const void *info,scs_context_t)
             break;
         }
     }else if(!strcmp(cfg->id,"truck") || !strcmp(cfg->id,"car")){
+        drivetrain.configure(cfg->attributes);
         t56=roadtrip::viper_t56(cfg->attributes);
         t56_actor=0;
         strcpy(model_id,"?");
@@ -352,11 +362,19 @@ static void SCSAPIFUNC activity(scs_event_t event,const void*,scs_context_t) {
 static void SCSAPIFUNC frame_start(scs_event_t,const void *info,scs_context_t) {
     auto start=static_cast<const scs_telemetry_frame_start_t*>(info);
     if(start && (start->flags&SCS_TELEMETRY_FRAME_START_FLAG_timer_restart))leave_drive();
+    cruise_inputs={};
     speed_valid=brake_sample=false;clutch_input=clutch_effective=-1;
     engine_gear=INT_MIN;engine_rpm=-1;pedals={};
     if(start)pedals.sim_us=start->paused_simulation_time;
 }
 static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_context_t context) {
+    if((intptr_t)context==14 || (intptr_t)context==15){
+        if((intptr_t)context==14 && v && v->type==SCS_VALUE_TYPE_bool)
+            cruise_inputs.motor=v->value_bool.value!=0;
+        if((intptr_t)context==15 && v && v->type==SCS_VALUE_TYPE_u32)
+            cruise_inputs.retarder=v->value_u32.value!=0;
+        return;
+    }
     if((intptr_t)context==11){
         if(v && v->type==SCS_VALUE_TYPE_fvector && std::isfinite(v->value_fvector.z))
             pedals.accel_z=v->value_fvector.z;
@@ -377,6 +395,8 @@ static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_co
     float value=v->value_float.value;
     switch((intptr_t)context){
         case 0:speed=value;speed_valid=true;break;
+        case 12:cruise_inputs.target=value;break;
+        case 13:if(value>=0 && value<=1)cruise_inputs.effective_brake=value;break;
         case 5:engine_rpm=value;break;
         case 1:brake=value;brake_sample=value>=0 && value<=1;
             if(brake_sample)pedals.brake=int(value*100+.5f);
@@ -390,6 +410,26 @@ static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_co
                 ((intptr_t)context==2?clutch_input:clutch_effective)=int(value*100+0.5f);
             break;
     }
+}
+static bool manual_shift_held(){
+    return keyboard_action_held(gears.up) || keyboard_action_held(gears.down) ||
+        keyboard_action_held(gears.neutral) || keyboard_action_held(gears.higher) ||
+        keyboard_action_held(gears.lower) || keyboard_action_held(gears.mode) ||
+        keyboard_action_held(gears.program);
+}
+static bool update_cruise(ULONGLONG now,bool gas,bool stop_key){
+    const bool automatic=shifter==Shifter::Automatic && !h_mode;
+    const auto &c=cruise_inputs;
+    const bool running=automatic && pedals.running==1 && speed_valid && engine_rpm>0 &&
+                       !gas && pedals.throttle==0;
+    drivetrain.observe_idle(now,engine_rpm,running && std::fabs(speed)<.05f && pedals.effective==0 &&
+                            (engine_gear==0 || clutch_effective>=98));
+    const bool allow=running && c.target>0 && patched && selected_valid && power_device_registered &&
+        power_device_active && brake_sample && brake==0 && !stop_key && c.effective_brake==0 &&
+        pedals.parking==0 && (!motor_registered || c.motor==0) &&
+        (!retarder_registered || c.retarder==0) && clutch_input==0 && !manual_shift_held();
+    const roadtrip::CruiseSample s{speed,c.target,selected,engine_rpm,engine_gear,pedals.effective,clutch_effective};
+    return cruise.update(now,s,drivetrain,allow,hints_available && gears.higher.semantic && gears.lower.semantic);
 }
 static void update_outputs(ULONGLONG now) {
     const bool stop_key=keyboard_action_held(brake_binding);
@@ -442,8 +482,9 @@ static void update_outputs(ULONGLONG now) {
     const int ignition_sent=delivered[2]?2:delivered[3]?3:0;
     start_target=controls.ignition.update(now,start_key,lever.gear,can_start,fully_open,pedals.electric,ignition_sent);
     clutch_target=target;
-    power_axis_until=(power || target)?now+250:0;
-    request=power?Power:target?Clutch:Idle;
+    const bool adaptive=update_cruise(now,gas,stop_key);
+    power_axis_until=(power || target || adaptive)?now+250:0;
+    request=power?Power:target?Clutch:adaptive?Cruise:Idle;
     const char *status=!h_mode?"other-mode":!t56?"vehicle-or-ratios":!h_hook_ready?"no-hook":
         !candidate?"key-or-device":!actor?"no-player":t56_actor!=actor?"vehicle-changed":
         !eligible?h_reason.load():!controls.clutch_armed?"release-key":
@@ -595,6 +636,7 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
     ini=folder+L"\\road_trip_shift.ini";
     enabled=GetPrivateProfileIntW(L"plugin",L"enabled",1,ini.c_str())!=0;
     paused=true;last_shifter=shifter=Shifter::Unknown;selected_valid=false;shifter_label="?";check_until=0;
+    drivetrain={};cruise_inputs={};
     t56=h_mode=false;t56_actor=0;strcpy(model_id,"?");
     load_settings();init_input_paths(ini.c_str());
     auto subscribe=[&](scs_event_t e,scs_telemetry_event_callback_t fn){
@@ -607,13 +649,16 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
     const char *names[]={"truck.speed","truck.input.brake","truck.input.clutch","truck.effective.clutch",
                          "truck.engine.gear","truck.engine.rpm","truck.input.throttle",
                          "truck.effective.throttle","truck.engine.enabled","truck.brake.parking",
-                         "truck.electric.enabled","truck.local.acceleration.linear"};
+                         "truck.electric.enabled","truck.local.acceleration.linear","truck.cruise_control",
+        "truck.effective.brake","truck.brake.motor","truck.brake.retarder"};
     for(unsigned i=0;i<sizeof(names)/sizeof(*names);i++){
         auto flags=SCS_TELEMETRY_CHANNEL_FLAG_each_frame|SCS_TELEMETRY_CHANNEL_FLAG_no_value;
-        auto type=i==4?SCS_VALUE_TYPE_s32:i==11?SCS_VALUE_TYPE_fvector:
-            i>=8?SCS_VALUE_TYPE_bool:SCS_VALUE_TYPE_float;
-        if(api->register_for_channel(names[i],SCS_U32_NIL,type,flags,sample,(void*)(intptr_t)i)!=SCS_RESULT_ok)
-            log("Unavailable: %s",names[i]);
+        auto type=i==4?SCS_VALUE_TYPE_s32:i==11?SCS_VALUE_TYPE_fvector:i==15?SCS_VALUE_TYPE_u32:
+            ((i>=8 && i<=10) || i==14)?SCS_VALUE_TYPE_bool:SCS_VALUE_TYPE_float;
+        bool ok=api->register_for_channel(names[i],SCS_U32_NIL,type,flags,sample,(void*)(intptr_t)i)==SCS_RESULT_ok;
+        if(!ok)log("Unavailable: %s",names[i]);
+        if(i==14)motor_registered=ok;
+        if(i==15)retarder_registered=ok;
     }
     if(!clutch_report.open(folder+L"\\clutch-check.txt",VERSION))log("Clutch report worker unavailable");
     if(!launch_report.open(folder+L"\\launch-check.tsv",VERSION))log("Launch report worker unavailable");

@@ -88,20 +88,23 @@ static bool add_call(uint32_t rva,unsigned n,void *target) {
     int32_t rel=(int32_t)diff;memcpy(p.replacement+1,&rel,4);return true;
 }
 // The seven stock cruise checks immediately follow reads of the adaptive mode.
-// Keep the original CMP unless the same expiring request drives aforward and
-// High Power. No CALL into a seven-byte site: resume directly at site + 7.
+// Power and Cruise both open the adaptive path. Only Power changes the
+// program or the gas pedal. read_mode() checks expiry before these sites.
 static bool add_cruise_compare(uint32_t rva) {
     static_assert(sizeof(request)==1 && decltype(request)::is_always_lock_free);
     auto site=reinterpret_cast<unsigned char*>(base+rva);
-    auto stub=thunk_memory.take(32);
+    static_assert(Idle==0 && Power==1 && Clutch==2 && Cruise==3);
+    auto stub=thunk_memory.take(36);
     if(!stub)return false;
     auto q=stub;
     *q++=0x50; *q++=0x48; *q++=0xB8; // push rax; mov rax, &request
     uintptr_t state=(uintptr_t)&request;
     memcpy(q,&state,8);q+=8;
-    *q++=0x80; *q++=0x38; *q++=Power; // cmp byte ptr [rax], Power
+    *q++=0x8A; *q++=0x00;             // mov al,[rax] (one snapshot)
+    *q++=0x24; *q++=1;                // and al,1
+    *q++=0x3C; *q++=1;                // cmp al,1
     *q++=0x58;                        // pop rax preserves flags
-    *q++=0x74; *q++=7;                // equal flags already set for kickdown
+    *q++=0x74; *q++=7;                // equal for either automatic request
     memcpy(q,site,7);q+=7;            // stock RCX, RAX or R14B comparison
     *q++=0xE9;
     int64_t back=(int64_t)(uintptr_t)(site+7)-(int64_t)(uintptr_t)(q+4);

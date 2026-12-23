@@ -127,6 +127,7 @@ static void test_remapped_lever(){
     puts("PASS: live remap U/J/M, no old or guessed lever keys, clear pending tap");
 }
 #include "h-tests.h"
+#include "cruise-tests.h"
 
 static void test_cruise() {
     // Synthesise a stock CMP followed by SETE. Never run the game image.
@@ -238,6 +239,7 @@ static void test_cruise() {
     configure("hshifter");frame(false,false,false);
     configure("arcade");expected=Shifter::Automatic;frame(false,false,false);
     configure("automatic");frame(false,false,false);
+    test_adaptive(probes,actor,selected);
     configure("unknown");frame(false,false,false);
     configure("manual");frame(false,false,false);
     puts("PASS: confirmed automatic/manual changes, color, priority over program, no guessed/duplicate notices");
@@ -437,7 +439,7 @@ int wmain(int argc,wchar_t **argv) {
     api.register_device=verify_device;
     assert(scs_input_init(SCS_INPUT_VERSION_1_00,&api)==SCS_RESULT_ok);
     assert(ignition_available);
-    test_signature_resolution();test_lever_bindings();test_remapped_lever();test_cruise();
+    test_signature_resolution();test_lever_bindings();test_remapped_lever();test_load();test_cruise();
     scs_input_shutdown();
     assert(argc==1 || argc==2);
     if(argc==2) {
