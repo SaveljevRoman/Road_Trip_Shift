@@ -17,7 +17,7 @@
 #include "clutch_report.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.5.1 experimental";
+static constexpr auto VERSION="0.5.2 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -144,28 +144,42 @@ struct PausedLever {
     ULONGLONG until=0;
 };
 static PausedLever saved_lever;
-static void remember_lever(){
-    if(!saved_lever.owner && !paused && enabled && foreground && power_device_active &&
-       h_mode && t56 && h_applied && t56_actor && h_owner==t56_actor && h_available==t56_actor &&
-       GetTickCount64()<h_until && lever.engaged && !lever.trying && !clutch_target &&
-       !controls.release.held && engine_gear && engine_gear==lever.gear && h_gear==engine_gear)
-        saved_lever={t56_actor,engine_gear,false,h_until.load()};
+static int settled_gear;
+static void forget_lever(){
+    menu_slot.box=0;
+    saved_lever={};
 }
-// The first native slot poll can precede the first unpaused telemetry frame.
+static void remember_lever(){
+    // The device callback can arrive between frame_start and the gear
+    // sample. Only the last completed, coupled frame can confirm a slot.
+    if(saved_lever.owner || paused || !enabled || !foreground || !power_device_active ||
+       !h_mode || !t56 || !h_applied || !t56_actor || h_owner!=t56_actor ||
+       h_available!=t56_actor || !lever.engaged || lever.trying || clutch_target ||
+       controls.release.held || !settled_gear || settled_gear!=lever.gear ||
+       h_gear!=settled_gear || (engine_gear!=INT_MIN && engine_gear!=settled_gear))return;
+    saved_lever={t56_actor,settled_gear,false,GetTickCount64()+250};
+    menu_slot.actor=t56_actor;
+    menu_slot.until=saved_lever.until;
+    menu_slot.box=h_applied_box.load();
+}
+// Re-arm normal input only on the same player and gearbox. The menu slot
+// bridges earlier native polls, including a temporarily missing SDK device.
 static void prime_lever(){
     if(paused || !power_device_active || !saved_lever.from_pause)return;
     const auto actor=saved_lever.owner;
     DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+    const auto player=player_brake_owner();
     if(GetTickCount64()>=saved_lever.until || !enabled || !foreground || pid!=GetCurrentProcessId() ||
-       !h_mode || !t56 ||
-       !h_hook_ready || !clutch_key || actor!=t56_actor || actor!=h_available ||
-       actor!=player_brake_owner()){
-        saved_lever={};return;
+       !h_mode || !t56 || !h_hook_ready || !clutch_key || !menu_slot.box || actor!=t56_actor ||
+       (player && actor!=player)){
+        forget_lever();return;
     }
+    if(!player || actor!=h_available)return;
     h_gear=saved_lever.gear;h_until=saved_lever.until;h_owner=actor;
 }
 static void reset_controls(bool keep_lever=false) {
-    if(!keep_lever)saved_lever={};
+    if(!keep_lever)forget_lever();
+    settled_gear=0;
     clutch_report.cancel();launch_report.cancel();release_h();
     request=Idle;power_axis_until=0;clutch_target=0;start_target=0;
     brake_actor=0;controls={};cruise={};drivetrain.candidate=0;
@@ -368,7 +382,12 @@ static void refresh_keys(ULONGLONG now) {
 static void SCSAPIFUNC configuration(scs_event_t,const void *info,scs_context_t) {
     auto cfg=static_cast<const scs_telemetry_configuration_t*>(info);
     if(!cfg || !cfg->id)return;
-    if(!strcmp(cfg->id,SCS_TELEMETRY_CONFIG_controls)){
+    // SDK ordering permits configuration -> paused -> frame_start.
+    // Save before clearing a repeated H configuration in the same frame.
+    const bool controls_event=!strcmp(cfg->id,SCS_TELEMETRY_CONFIG_controls);
+    if(!controls_event && strcmp(cfg->id,"truck") && strcmp(cfg->id,"car"))return;
+    if(h_mode && t56)remember_lever();
+    if(controls_event){
         shifter=Shifter::Unknown;shifter_label="?";h_mode=false;
         for(auto a=cfg->attributes;a && a->name;++a){
             if(strcmp(a->name,SCS_TELEMETRY_CONFIG_ATTRIBUTE_shifter_type) || a->value.type!=SCS_VALUE_TYPE_string)continue;
@@ -381,34 +400,49 @@ static void SCSAPIFUNC configuration(scs_event_t,const void *info,scs_context_t)
             }
             break;
         }
-    }else if(!strcmp(cfg->id,"truck") || !strcmp(cfg->id,"car")){
+    }else{
         drivetrain.configure(cfg->attributes);
         t56=roadtrip::viper_t56(cfg->attributes);
-        t56_actor=0;
+        const auto player=saved_lever.owner?player_brake_owner():0;
+        if(!t56 || !saved_lever.owner || (player && player!=saved_lever.owner))t56_actor=0;
         strcpy(model_id,"?");
         for(auto a=cfg->attributes;a && a->name;++a)
             if(!strcmp(a->name,"id") && a->value.type==SCS_VALUE_TYPE_string && a->value.value_string.value)
                 snprintf(model_id,sizeof model_id,"%.63s",a->value.value_string.value);
-    }else return;
-    h_available=0;h_reason="waiting";
-    leave_drive();reload_bindings=true;
+    }
+    // Opening the desktop can re-emit the unchanged H controls and truck.
+    // The native box identity and player are checked again on every handoff.
+    const bool same=saved_lever.owner && h_mode && t56 && menu_slot.box &&
+                    t56_actor==saved_lever.owner;
+    if(!same){h_available=0;h_reason="waiting";}
+    leave_drive(same);reload_bindings=true;
+    if(same)prime_lever();
 }
 static void SCSAPIFUNC activity(scs_event_t event,const void*,scs_context_t) {
     const bool stop=event==SCS_TELEMETRY_EVENT_paused;
     if(stop){
         remember_lever();
-        if(saved_lever.owner && !saved_lever.from_pause){
-            if(GetTickCount64()<saved_lever.until)saved_lever.from_pause=true;
-            else saved_lever={};
+        if(saved_lever.owner && menu_slot.box){
+            saved_lever.from_pause=true;
+            menu_slot.until=~ULONGLONG{0}; // no physics time elapses in the menu
         }
-    }else if(saved_lever.from_pause)saved_lever.until=GetTickCount64()+250;
+    }else if(saved_lever.from_pause){
+        saved_lever.until=GetTickCount64()+250;
+        menu_slot.until=saved_lever.until;
+    }
+    if(t56 && h_mode)log("Road Trip Shift: H %s slot=%d gear=%d device=%d box=%d",
+        stop?"pause":"resume",saved_lever.gear,engine_gear==INT_MIN?-2:engine_gear,
+        int(power_device_active.load()),int(menu_slot.box!=0));
     paused=stop;
     leave_drive(true);reload_bindings=true;
     if(!paused)prime_lever();
 }
 static void SCSAPIFUNC frame_start(scs_event_t,const void *info,scs_context_t) {
     auto start=static_cast<const scs_telemetry_frame_start_t*>(info);
-    if(start && (start->flags&SCS_TELEMETRY_FRAME_START_FLAG_timer_restart))leave_drive();
+    if(start && (start->flags&SCS_TELEMETRY_FRAME_START_FLAG_timer_restart)){
+        leave_drive(saved_lever.from_pause);
+        if(saved_lever.owner)prime_lever();
+    }
     cruise_inputs={};
     speed_valid=brake_sample=false;clutch_input=clutch_effective=-1;
     engine_gear=INT_MIN;engine_rpm=-1;pedals={};
@@ -511,14 +545,25 @@ static void update_outputs(ULONGLONG now) {
     if(actor && !t56_actor)t56_actor=actor;
     const bool eligible=actor && actor==t56_actor && actor==h_available.load();
     if(saved_lever.owner && !paused){
-        if(!saved_lever.from_pause || now>=saved_lever.until ||
-           (power_device_active && (!eligible || actor!=saved_lever.owner))){
-            release_h();saved_lever={};
-        }else if(power_device_active && engine_gear!=INT_MIN){
-            if(!engine_gear || engine_gear==saved_lever.gear){
-                lever.gear=saved_lever.gear;lever.engaged=true;
-            }else release_h();
-            saved_lever={};
+        if(!menu_slot.box || now>=saved_lever.until ||
+           (!saved_lever.from_pause && (power_device_active ||
+               (engine_gear!=INT_MIN && engine_gear!=saved_lever.gear))) ||
+           (power_device_active && (!candidate || (actor && actor!=saved_lever.owner)))){
+            log("Road Trip Shift: H cancel slot=%d gear=%d device=%d eligible=%d box=%d",saved_lever.gear,
+                engine_gear==INT_MIN?-2:engine_gear,int(power_device_active.load()),int(eligible),int(menu_slot.box!=0));
+            release_h();forget_lever();
+        }else if(saved_lever.from_pause && eligible && engine_gear!=INT_MIN){
+            // A telemetry sample alone cannot prove that the returning H
+            // handler is still the same box. Keep the identity check until
+            // the first successful native poll, even if the gear matches.
+            const bool conflict=engine_gear && engine_gear!=saved_lever.gear;
+            if(conflict || h_applied){
+                if(conflict)release_h();
+                else {lever.gear=saved_lever.gear;lever.engaged=true;}
+                log("Road Trip Shift: H %s slot=%d gear=%d",conflict?"cancel":"return",
+                    saved_lever.gear,engine_gear);
+                forget_lever();
+            }else prime_lever();
         }
     }
     const bool clutch=controls.clutch(eligible,clutch_down,eligible);
@@ -551,6 +596,10 @@ static void update_outputs(ULONGLONG now) {
     const int ignition_sent=delivered[2]?2:delivered[3]?3:0;
     start_target=controls.ignition.update(now,start_key,lever.gear,can_start,fully_open,pedals.electric,ignition_sent);
     clutch_target=target;
+    if(!eligible || target || clutch || !lever.engaged || lever.trying || clutch_effective>0)
+        settled_gear=0;
+    else if(engine_gear!=INT_MIN)
+        settled_gear=engine_gear==lever.gear && clutch_effective==0 ? engine_gear:0;
     const bool adaptive=update_cruise(now,gas,stop_key);
     power_axis_until=(power || target || adaptive)?now+250:0;
     request=power?Power:target?Clutch:adaptive?Cruise:Idle;
@@ -628,7 +677,7 @@ static void SCSAPIFUNC power_input_activity(scs_u8_t active,scs_context_t) {
     // Deactivation may precede the SDK pause notification. Without that
     // notification a normal disconnect must not restore a previous gear.
     if(!active)remember_lever();
-    else if(!saved_lever.from_pause)saved_lever={};
+    else if(!saved_lever.from_pause)forget_lever();
     power_device_active=active!=0;delivered[0]=delivered[1]=-1;
     delivered[2]=delivered[3]=0;hint_button=0;reset_controls(true);
     if(active)prime_lever();
@@ -737,7 +786,7 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_input_init(scs_u32_t version,
     return result;
 }
 extern "C" __declspec(dllexport) SCSAPI_VOID scs_input_shutdown() {
-    hints_available=ignition_available=power_device_registered=false;power_input_activity(0,nullptr);saved_lever={};
+    hints_available=ignition_available=power_device_registered=false;power_input_activity(0,nullptr);forget_lever();
 }
 extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t version,const scs_telemetry_init_params_t *params) {
     if(!params || SCS_GET_MAJOR_VERSION(version)!=1)return SCS_RESULT_unsupported;

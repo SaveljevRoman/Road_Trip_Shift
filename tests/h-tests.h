@@ -212,7 +212,7 @@ static void test_pause_gear(HBench &b){
         drive(gear);
         pause();
         frame(INT_MIN);frame(INT_MIN);
-        assert(!h_owner && !h_until && !h_trying && !offer());
+        assert(!h_owner && !h_until && !h_trying && offer()==gear && !h_applied);
         idle_inputs(0);
         start();
         assert(offer()==gear); // first native poll precedes frame_end
@@ -223,7 +223,7 @@ static void test_pause_gear(HBench &b){
     pressed_keys[VK_LSHIFT]=true;frame(5);assert(lever.tap);
     power_input_activity(0,nullptr);
     pause();frame(INT_MIN);start();
-    assert(!offer());
+    assert(offer()==5 && !h_applied);
     idle_inputs(SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame|SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation);
     assert(offer()==5);
     apply_bindings({});frame(0);assert(offer()==5);
@@ -232,7 +232,7 @@ static void test_pause_gear(HBench &b){
     pressed_keys[VK_LSHIFT]=false;frame(5);
     assert(offer()==5 && !lever.tap && !lever.trying);
     pause();power_input_activity(0,nullptr);power_input_activity(1,nullptr);
-    frame(INT_MIN);assert(!offer());start();assert(offer()==5);
+    frame(INT_MIN);assert(offer()==5 && !h_applied);start();assert(offer()==5);
     frame(5);assert(offer()==5);
     // The first input poll after a device notification can follow telemetry.
     idle_inputs(SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame|SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation);
@@ -241,12 +241,85 @@ static void test_pause_gear(HBench &b){
     frame(5);assert(offer()==5);
     puts("PASS: confirmed H gears survive pause, empty frames, both activation orders and a delayed profile read");
 
+    // Menu transitions are not the same as a suspended simulation: native
+    // input may poll before "started", even with the SDK device offline.
+    // Once the regular H layout sees N it may require a new clutch stroke.
+    auto configure_mode=[](const char *name){
+        scs_named_value_t attrs[2]{};
+        attrs[0].name=SCS_TELEMETRY_CONFIG_ATTRIBUTE_shifter_type;
+        attrs[0].value.type=SCS_VALUE_TYPE_string;
+        attrs[0].value.value_string.value=name;
+        scs_telemetry_configuration_t cfg{SCS_TELEMETRY_CONFIG_controls,attrs};
+        configuration(SCS_TELEMETRY_EVENT_configuration,&cfg,nullptr);
+    };
+    for(int gear:{1,2,3,4,5,6,-1}){
+        drive(gear);
+        // Input can stop in the middle of a frame, after samples were cleared.
+        frame_start(0,nullptr,nullptr);
+        power_input_activity(0,nullptr);
+        frame_end(0,nullptr,nullptr);
+        pause();
+        frame(INT_MIN);
+        assert(offer()==gear);
+        assert(!h_applied && !h_owner && !h_trying && b.box[0xdc]==1);
+        idle_inputs(0);
+        configure_mode("hshifter");
+        vehicle(); // repeated config, same player and same physical box
+        assert(offer()==gear);
+        scs_telemetry_frame_start_t first{};
+        first.flags=SCS_TELEMETRY_FRAME_START_FLAG_timer_restart;
+        frame_start(0,&first,nullptr);frame_end(0,nullptr,nullptr);
+        assert(offer()==gear);
+        start();
+        assert(offer()==gear); // the device itself is still off
+        power_input_activity(1,nullptr);
+        assert(offer()==gear);
+        frame(gear);assert(offer()==gear && h_applied && !lever.trying);
+        idle_inputs(0);
+    }
+    drive(4);pause();start();
+    scs_telemetry_frame_start_t restart{};
+    restart.flags=SCS_TELEMETRY_FRAME_START_FLAG_timer_restart;
+    frame_start(0,&restart,nullptr);
+    assert(offer()==4);
+    frame(4);assert(offer()==4);
+    // SDK may publish configuration BEFORE the pause notification. Also
+    // cover one last ordinary telemetry frame after input deactivation.
+    drive(6);configure_mode("hshifter");vehicle();pause();assert(offer()==6);
+    start();frame(6);assert(offer()==6);
+    drive(4);power_input_activity(0,nullptr);frame(4);pause();
+    assert(offer()==4);start();power_input_activity(1,nullptr);assert(offer()==4);
+    drive(3);frame(INT_MIN);pause();assert(offer()==3);start();frame(3);assert(offer()==3);
+    drive(4);pause();power_input_activity(0,nullptr);start();
+    frame_start(0,nullptr,nullptr);frame_end(0,nullptr,nullptr);
+    power_input_activity(1,nullptr);frame(4);assert(offer()==4);
+    drive(3);pause();configure_mode("automatic");start();assert(!offer());
+    configure_mode("hshifter");
+    puts("PASS: H menu handles repeated controls ahead of pause, delayed deactivation and missing SDK sample");
+    drive(4);pause();configure_mode("manual");start();assert(!offer());
+    configure_mode("hshifter");
+    drive(4);pause();vehicle();
+    // An identical T56 definition is not permission to move another lever.
+    alignas(8) unsigned char replacement[sizeof b.box]{};
+    memcpy(replacement,b.box,sizeof replacement);replacement[0xdc]=1;
+    assert(h_decide(replacement,0,stock_auto)==1);
+    start();assert(!offer());
+    // If telemetry is first it cannot validate an unseen replacement box.
+    drive(5);pause();start();frame(5);
+    replacement[0xdc]=1;assert(h_decide(replacement,0,stock_auto)==1);
+    frame(5);assert(!offer());
+    drive(4);pause();b.box[0xe8]=1;assert(!offer());b.box[0xe8]=0;
+    start();assert(!offer());
+    drive(4);pause();b.box[0xdc]=0;assert(h_decide(b.box,0,stock_auto)==0);
+    start();assert(!offer());
+    puts("PASS: game menu retains the confirmed H slot before first SDK frame, timers and identical config, with no pedal or hardware takeover");
+
     drive(3);power_input_activity(0,nullptr);power_input_activity(1,nullptr);
     pause();start();assert(!offer()); // an earlier disconnect is not a pause
     drive(3);pause();saved_lever.until=0;start();assert(offer()==3); // long pause is fine
     saved_lever.until=0;frame(0);assert(!offer()); // stale after resume
     drive(3);pause();vehicle("other");start();assert(!offer());
-    vehicle();drive(4);pause();vehicle();start();assert(!offer());
+    vehicle();drive(4);pause();vehicle();start();assert(offer()==4);
     drive(4);pause();b.box[0x10]^=8;b.poll();start();assert(!offer());b.box[0x10]^=8;
     drive(3);pause();b.poll(2);start();assert(offer(2)==2 && !offer());
     drive(3);pause();focused=false;frame(INT_MIN);focused=true;start();assert(!offer());

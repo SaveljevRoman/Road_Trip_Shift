@@ -171,6 +171,14 @@ static std::atomic<bool> h_applied{},h_trying{};
 static std::atomic<uintptr_t> h_trial_box{};
 static std::atomic<const char*> h_reason{"waiting"};
 static std::atomic<uintptr_t> h_available{},h_owner{};
+// The menu can poll the native H slot before SDK input is reactivated.
+// Only the exact box and actor that accepted the last gear may see it.
+static std::atomic<uintptr_t> h_applied_box{};
+struct MenuSlot {
+    std::atomic<uintptr_t> box{},actor{};
+    std::atomic<ULONGLONG> until{};
+};
+static MenuSlot menu_slot;
 static std::atomic<int> h_gear{};
 static std::atomic<ULONGLONG> h_until{};
 static void release_h(){
@@ -192,7 +200,7 @@ static uint64_t h_decide(void *box,int stock,AutoClutch original){
     const auto unchanged=(uint64_t(uint32_t(stock))<<32)|automatic;
     h_applied=false;h_trial_box=0;
     if(original!=h_accessor){
-        h_available=0;h_reason="unknown-handler";return unchanged;
+        menu_slot.box=0;h_available=0;h_reason="unknown-handler";return unchanged;
     }
     auto p=static_cast<unsigned char*>(box);
     uintptr_t actor=0,handle=0;
@@ -203,15 +211,25 @@ static uint64_t h_decide(void *box,int stock,AutoClutch original){
     const bool available=automatic==1 && mode==2 && !handle && !stock && actor;
     h_reason=mode!=2?"layout":automatic!=1?"pedal-bound":handle || stock?"hardware-gear":"waiting";
     h_available=available?actor:0;
+    const auto parked=menu_slot.box.load();
+    if(parked && (!available || parked!=(uintptr_t)box || menu_slot.actor!=actor)){
+        // A real slot/pedal or a new box immediately invalidates the handoff.
+        menu_slot.box=0;h_owner=0;return unchanged;
+    }
     if(available && h_owner.load()==actor && power_device_active && GetTickCount64()<h_until.load()){
         int gear=h_gear.load();
         if(gear>=-1 && gear<=6){
             // The simulator will consume the actual SDK pedal and run its
             // own synchro and torque model. No force, RPM or gear writes.
-            p[0xdc]=0;h_applied=true;
+            p[0xdc]=0;h_applied_box.store((uintptr_t)box,std::memory_order_relaxed);h_applied=true;
             if(h_trying)h_trial_box=(uintptr_t)box;
             return uint64_t(uint32_t(gear))<<32;
         }
+    }
+    if(parked && GetTickCount64()<menu_slot.until.load()){
+        // Preserve the mechanical position only. Keep the game's clutch
+        // decision intact and never publish an active pedal or a shift.
+        return (uint64_t(uint32_t(h_gear.load()))<<32)|automatic;
     }
     return unchanged;
 }
