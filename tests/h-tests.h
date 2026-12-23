@@ -72,7 +72,7 @@ static void test_h_adapter(unsigned char *code,HBench &b){
         pressed_keys[VK_LMENU]=alt;pressed_keys[VK_LSHIFT]=up;pressed_keys[VK_LCONTROL]=lower;
         pressed_keys['N']=n;update_outputs(now);
     };
-    speed_valid=true;speed=0;engine_gear=0;
+    speed_valid=true;speed=0;engine_gear=0;engine_rpm=867;
     keys(false,false,false);
     keys(false,true,false);assert(tick()==1);
     wchar_t logdir[MAX_PATH],report[MAX_PATH];
@@ -318,6 +318,7 @@ static void test_viper_start(HBench &bench,unsigned w){
         assert(pedal==0);
         pressed_keys[VK_LMENU]=true;
         update_outputs(now+10);poll();assert(pedal==1);
+        update_outputs(now+42);poll();assert(pedal==1);
         pressed_keys[VK_LMENU]=false;
         update_outputs(now+300);poll();
         now+=300;
@@ -373,6 +374,85 @@ static void test_viper_start(HBench &bench,unsigned w){
     }
     puts("PASS: rolling 180 ms shift on gears 1-6, W re-entry, fifth-gear timings, standstill and reverse unchanged");
 
+    // Samples from .24 trials 9 and 19. Replay recorded RPM and speed
+    // as inputs only. The stand has no ATS engine or drivetrain simulation.
+    struct LaunchSample {int ms;float rpm,kmh;int min_axis,max_axis;};
+    auto replay=[&](const LaunchSample *points,size_t count){
+        setup(1,points[0].rpm,points[0].kmh/3.6f);
+        for(size_t j=1;j<count;j++){
+            const auto &p=points[j];
+            engine_rpm=p.rpm;speed=p.kmh/3.6f;
+            update_outputs(now+p.ms);poll();
+            assert(delivered[1]>=p.min_axis && delivered[1]<=p.max_axis);
+        }
+        // Lifting off must not instantly dump the pedal. Pressing Alt
+        // during the return has priority over all recovery logic.
+        const auto end=now+points[count-1].ms;
+        const float was=pedal;
+        pressed_keys[w]=false;update_outputs(end+16);poll();
+        assert(std::fabs(pedal-was)<=.04f);
+        pressed_keys[VK_LMENU]=true;update_outputs(end+32);poll();assert(pedal==1);
+        now=end+50;
+    };
+    const LaunchSample flat[]={
+        {0,1311,.005f,100,100},{47,1433,.005f,79,84},{94,1580,.005f,60,65},
+        {172,1794,.005f,53,59},{235,1954,.005f,46,52},{313,1903,.079f,39,45},
+        {375,1711,.464f,34,40},{453,1468,1.029f,37,42},{516,1125,1.839f,41,46},
+        {594,737,2.9f,47,51}
+    };
+    const LaunchSample slow[]={
+        {0,3055,5.898f,100,100},{62,3368,5.906f,78,83},{140,3686,5.915f,59,64},
+        {203,3951,5.922f,51,57},{265,3995,5.862f,44,50},{344,3940,5.603f,37,43},
+        {406,3821,5.107f,30,36},{484,3649,4.371f,23,29},{547,3387,3.386f,22,27},
+        {609,3040,2.127f,26,32},{687,2585,.58f,31,36},{750,2002,.11f,35,41},
+        {812,1377,.876f,42,46},{890,681,2.489f,47,52}
+    };
+    replay(flat,sizeof(flat)/sizeof(*flat));
+    replay(slow,sizeof(slow)/sizeof(*slow));
+    puts("PASS: .24 first-gear traces, anticipatory recovery under load, throttle lift and immediate re-press");
+
+    // SDK polls before frame_end. Braking and a low RPM alone never press
+    // the clutch. A new physical press can take effect in that same poll.
+    setup(1,1400,7,false);
+    update_outputs(now+200);poll();assert(pedal==0);
+    bench.poll();assert(h_applied);
+    engine_rpm=563;speed=9.034f/3.6f;pedals.running=1;
+    brake_sample=true;brake=.13f;pedals.brake=13;
+    update_outputs(now+216);poll();assert(pedal==0);
+    auto first_poll=[&]{return power_input_event(&out,SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame,nullptr);};
+    assert(first_poll()==SCS_RESULT_not_found && delivered[1]==0);
+    pressed_keys[VK_LMENU]=true;
+    focused=false;assert(first_poll()==SCS_RESULT_not_found);focused=true;
+    const auto expires=h_until.load();h_until=0;
+    assert(first_poll()==SCS_RESULT_not_found);h_until=expires;
+    bench.poll(1);assert(first_poll()==SCS_RESULT_not_found);bench.poll();
+    assert(first_poll()==SCS_RESULT_ok && out.input_index==1 && out.value_float.value==1.f);
+    assert(power_input_event(&out,0,nullptr)==SCS_RESULT_not_found);
+    assert(current()==Clutch && delivered[0]==0 && lever.gear==1 && start_target==0);
+    update_outputs(now+232);poll();assert(delivered[1]==100);
+    pressed_keys[VK_LMENU]=false;
+    brake=0;pedals={};now+=300;
+    puts("PASS: clutch re-press at input poll, no auto-clutch on braking, focus, timeout and lever guards");
+
+    // The driver, not the plugin, supplies extra gas on a hill. A slow
+    // rollback cannot close the pedal. Match RPM before handing back to ATS.
+    pedals.throttle=0;
+    setup(1,867,0,false);
+    for(int ms=20;ms<=700;ms+=20){
+        speed=-ms*.001f;engine_rpm=800;
+        update_outputs(now+ms);poll();
+        assert(pedal>.4f && gas_axis==0);
+    }
+    const float idle_pedal=pedal;
+    pressed_keys[w]=true;pedals.throttle=50;engine_rpm=1600;
+    for(int ms=720;ms<=1100;ms+=20){update_outputs(now+ms);poll();}
+    assert(pedal<idle_pedal && pedal>.25f && gas_axis==0);
+    speed=4.5f;engine_rpm=1100;
+    for(int ms=1120;ms<=1500;ms+=20){update_outputs(now+ms);poll();}
+    assert(pedal==0 && gas_axis==0 && current()==Idle);
+    now+=1600;pedals={};
+    puts("PASS: rollback, driver throttle, no injected gas, clutch release on forward motion");
+
     // Persist launch frames independently from ordinary shifts. Logging
     // must not change the axis and must survive the next six road shifts.
     {
@@ -387,7 +467,7 @@ static void test_viper_start(HBench &bench,unsigned w){
         for(int ms=16;ms<=2608;ms+=16){
             speed=ms/200.f;
             update_outputs(now+ms);poll();
-            if(ms==400)assert(pedal>=.22f && pedal<=.30f);
+            if(ms==400)assert(pedal>=.29f && pedal<=.33f);
         }
         now+=2700;
         for(int i=0;i<8;++i){setup(3,3500,20);now+=240;}
@@ -396,16 +476,19 @@ static void test_viper_start(HBench &bench,unsigned w){
         assert(launch_report.attempts.size()==6);
         setup(1,1750,0);
         for(int ms=16;ms<=2608;ms+=16){speed=ms/200.f;update_outputs(now+ms);poll();}
+        for(int ms=2700;ms<=5100;ms+=100){update_outputs(now+ms);poll();}
         launch_report.close();
         const auto data=read_input_file(name);
         assert(data.find("after_up_ms")!=std::string::npos && data.find("accel_z_mps2")!=std::string::npos);
+        assert(data.find("\t32\t-1\t1234567\t80\t-1\tpressed\t")!=std::string::npos);
         assert(data.find("\t1234567\t")!=std::string::npos && data.find("\t-2.500\t")!=std::string::npos);
-        assert(data.find("\t950\tapproach\t")!=std::string::npos && data.find("\t950\tbite\t")!=std::string::npos);
-        assert(data.find("\t400\t")!=std::string::npos && data.find("\t2512\t")!=std::string::npos);
+        assert(data.find("\t80\t850\tapproach\t")!=std::string::npos && data.find("\t80\t850\tbalance\t")!=std::string::npos);
+        assert(data.find("\t400\t")!=std::string::npos && data.find("\t5000\t")!=std::string::npos);
+        assert(data.find("idle_drop_rpm")!=std::string::npos && data.find("launch_ms")==std::string::npos);
         assert(std::count(data.begin(),data.end(),'\n')>=160 && data.size()<256*1024);
         assert(DeleteFileW(name));
-        now+=2700;pedals={};
-        puts("PASS: dense launch TSV, physics time, acceleration, duration, six launches isolated from road shifts");
+        now+=5200;pedals={};
+        puts("PASS: dense launch TSV, physics time, acceleration, idle feedback, six launches isolated from road shifts");
     }
     // Captured .22 first-gear launch at 50% throttle. At +422 ms the
     // command was already 7% (ATS's fully engaged range), then 422 rpm.
@@ -422,42 +505,84 @@ static void test_viper_start(HBench &bench,unsigned w){
         speed=(a.kmh+(b.kmh-a.kmh)*fraction)/3.6f;
         update_outputs(now+ms);poll();
         if(ms==320)assert(pedal>=.22f && pedal<=.35f);
-        if(ms>=400)assert(pedal>=.22f && pedal<=.33f);
+        if(ms>=400)assert(pedal>=.35f && pedal<=.53f);
         if(ms==420)assert(!strcmp(controls.release.phase,"recover"));
     }
     engine_rpm=1650;speed=4.5f;
     for(int ms=516;ms<=1856;ms+=16){update_outputs(now+ms);poll();}
     assert(pedal==0);now+=2000;
     puts("PASS: .22 stall trace stays above the effective bite with falling RPM");
-    // Exercise every control duration at several frame rates. Actual speed
-    // rises as a successful start would, with no low RPM intervention.
-    for(int duration:{650,950,1500})for(bool gas:{true,false})for(int dt:{8,16,33,50}){
-        launch_ms=duration;
-        setup(1,gas?1600.f:1030.f,0,gas);
-        assert(pedal==1);
+    // With no gas the first-gear load must remain bounded by the RPM
+    // feedback, even far past the old 950 ms and 3 s deadlines.
+    for(int drop:{40,80,120})for(int dt:{8,16,33,50}){
+        drop_rpm=drop;
+        setup(1,867,0,false);
+        assert(pedal==1 && controls.release.first.idle==867.f);
         int ms=0;
-        while(pedal && ms<2000){
-            float before=pedal;
+        for(;ms<6000;){
             ms+=dt;
-            speed=std::min(5.f,ms/125.f);
+            engine_rpm=ms<350?867.f:867.f-drop;
+            speed=std::min(1.5f,ms*.0004f);
             update_outputs(now+ms);poll();
-            assert(pedal<=before && before-pedal<=.005f*dt+.011f);
-            if(ms>=220 && ms<270)assert(pedal>=.26f && pedal<=.33f);
-            if(ms>=350 && ms<400)assert(pedal>=.19f && pedal<=.31f);
-            if(ms>300 && ms<duration-100)assert(before-pedal<=.0007f*dt+.011f);
+            assert(pedal>0 && gas_axis==0);
+            if(ms>=450)assert(pedal>=.45f && pedal<=.70f);
         }
-        assert(ms>=duration-8 && ms<=duration+dt && pedal==0 && current()==Idle);
-        now+=ms;
+        // Rolling backwards at the same speed must not qualify for lock.
+        speed=-4.5f;
+        for(int i=0;i<8;i++){ms+=dt;update_outputs(now+ms);poll();}
+        assert(pedal>.4f);
+        // When the shaft catches up, complete the stroke exactly once.
+        speed=engine_rpm/243.f;
+        for(int i=0;i<50;i++){
+            const float previous=pedal;
+            ms+=dt;update_outputs(now+ms);poll();
+            assert(pedal<=previous);
+        }
+        assert(!pedal && current()==Idle);
+        engine_rpm=590;speed=1.5f;brake=.2f;pedals.brake=20;
+        update_outputs(now+ms+dt);poll();assert(!pedal);
+        brake=0;pedals={};now+=ms+dt;
     }
-    launch_ms=950;
+    drop_rpm=80;
+    // .24 trial 26: 867 rpm, no gas or brake. At +250 ms the old
+    // request was 31%, continuing towards a stall at +359 ms.
+    setup(1,867,0,false);
+    const Point coast[]={{31,867,0},{78,867,0},{109,867,0},{140,867,0},{172,863,0},
+        {203,843,.003f},{234,797,.02f},{250,754,.044f},{265,704,.078f},{297,598,.185f}};
+    float light_contact=0;
+    for(const auto &p:coast){
+        speed=p.kmh/3.6f;engine_rpm=p.rpm;
+        update_outputs(now+p.t);poll();assert(gas_axis==0);
+        if(p.t==172){light_contact=pedal;assert(pedal>=.54f && pedal<=.60f);}
+        if(p.t>=250)assert(pedal>light_contact && pedal>=.59f);
+    }
+    assert(!strcmp(controls.release.phase,"recover"));
+    pressed_keys[VK_LMENU]=true;update_outputs(now+320);poll();assert(pedal==1);
+    now+=400;
+    // .24 trial 27: the engine and driveline meet around 12 km/h.
+    // Once locked, lifting W and lightly braking must not open the pedal.
+    setup(1,3024,0);
+    for(int ms=20;ms<=800;ms+=20){
+        engine_rpm=std::max(1083.f,3024.f-2.45f*ms);
+        speed=ms*.0031f;
+        update_outputs(now+ms);poll();
+    }
+    assert(pedal>0);
+    engine_rpm=820;speed=11.592f/3.6f;
+    for(int ms=820;ms<=1120;ms+=20){update_outputs(now+ms);poll();}
+    assert(!pedal);
+    pressed_keys[w]=false;engine_rpm=1665;speed=24.71f/3.6f;
+    update_outputs(now+1160);poll();assert(!pedal);
+    now+=1200;
+    puts("PASS: Viper idle roll, .24 zero-gas and rolling traces, rollback, sync and no autonomous re-press");
     // A bare tap must not drop an unfinished release to zero, even if
     // ATS is still reporting the old gear under load.
     setup(1,1550,0);
     update_outputs(now+50);poll();
     pressed_keys[VK_LSHIFT]=true;update_outputs(now+100);poll();
     pressed_keys[VK_LSHIFT]=false;update_outputs(now+150);poll();
-    assert(pedal>=.44f && pedal<=.51f);
-    update_outputs(now+200);poll();assert(pedal>=.32f && pedal<=.38f);
+    assert(pedal>=.51f && pedal<=.57f);
+    update_outputs(now+200);poll();assert(pedal>=.44f && pedal<=.50f);
     pressed_keys[VK_LMENU]=true;update_outputs(now+220);poll();assert(pedal==1 && lever.gear==1);
     now+=300;
     setup(1,1600,0);
@@ -465,9 +590,12 @@ static void test_viper_start(HBench &bench,unsigned w){
     float bite=pedal;
     engine_rpm=960;
     update_outputs(now+350);poll();
-    assert(pedal>bite && pedal<=bite+.08f);
+    assert(pedal>bite && pedal<=bite+.10f);
     engine_rpm=2100;speed=2;
-    for(int i=8;i<=26;++i){update_outputs(now+i*50);poll();}
+    for(int i=8;i<=26;++i){
+        speed=std::min(5.f,speed+.25f);
+        update_outputs(now+i*50);poll();
+    }
     assert(pedal==0);now+=1400;
     puts("PASS: responsive first gear, low RPM recovery and progressive bite at 8/16/33/50 ms");
     {
@@ -509,7 +637,9 @@ static void test_viper_start(HBench &bench,unsigned w){
     for(int i=1;i<=70;++i){
         update_outputs(now+i*50);poll();
     }
-    assert(pedal==0); // bounded even if the car fails to move
+    assert(pedal>0); // no timed dump while the car is still stopped
+    speed_valid=false;
+    update_outputs(now+3550);poll();assert(pedal==0); // loss of telemetry cancels the launch
     now+=3600;
     setup(0,2000,0);assert(pedal==0);
     setup(2,2000,0);assert(pedal==1);
@@ -519,6 +649,7 @@ static void test_viper_start(HBench &bench,unsigned w){
     pressed_keys[w]=false;update_outputs(now+10);
     for(int i=1;i<=40;++i){
         float before=pedal;
+        speed=std::min(5.f,i*.25f);
         update_outputs(now+10+i*50);poll();
         assert(pedal<=before && before-pedal<=.34f);
     }

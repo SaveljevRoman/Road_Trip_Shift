@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cmath>
 #include <algorithm>
 
 namespace roadtrip {
@@ -31,24 +32,72 @@ struct DoubleBrake {
     }
 };
 
-// The H gearbox maps the first 10% of return travel to a fully open
-// clutch. Ease through that free travel, then progressively transmit torque.
-// Only the pedal signal changes. A new press always cancels the release.
-constexpr int min_launch_ms=650,default_launch_ms=950,max_launch_ms=1500,launch_step_ms=50;
+// Viper T56, first gear only. 0.4.24 trial 27 with the pedal fully
+// released gave 67.3-67.5 engine rpm per km/h on the stock tyres.
+constexpr int min_drop_rpm=40,default_drop_rpm=80,max_drop_rpm=120,drop_step_rpm=10;
+struct FirstGear {
+    float idle=850.f,axis=100.f,previous=-1.f,falling=0,trim=0;
+    bool finishing=false;
+
+    int balance(float ms,float rpm,float speed,int throttle,int drop,const char *&phase){
+        const float floor=std::max(700.f,idle-drop);
+        const float shaft=std::max(0.f,speed)*243.f;
+        const float slip=rpm-shaft;
+        // A rolling car can carry the engine once speeds agree. Never
+        // reopen the pedal on braking after this point. Rollback cannot
+        // qualify as forward synchronisation.
+        if((shaft>=floor-40.f && slip<=65.f) || shaft>=floor+250.f)finishing=true;
+        float goal=0;
+        if(!finishing){
+            if(ms>0 && previous>=0){
+                const float fall=std::max(0.f,(previous-rpm)*1000.f/ms);
+                falling+=(fall-falling)*std::min(ms/60.f,1.f);
+            }
+            if(ms>0 || previous<0)previous=rpm;
+
+            // At idle start near light contact, then find the load the
+            // engine can carry. The offset adapts even at zero throttle.
+            // Throttle here is a measured input, never a request for gas.
+            const float load=std::min(1.f,throttle/50.f);
+            const float error=floor+600.f*load-rpm;
+            const float predicted=error+std::min(800.f,.105f*falling);
+            if(axis<=64.f)
+                trim=std::clamp(trim+(1.f-load)*std::clamp(error,-140.f,140.f)*ms*.000055f,-12.f,12.f);
+            const float contact=58.f-21.f*load-.22f*std::max(0,throttle-50);
+            goal=std::clamp(contact+(1.f-load)*trim+predicted*(.026f-.0175f*load),18.f,78.f);
+            goal*=std::clamp((floor+250.f-shaft)/300.f,0.f,1.f);
+            phase=axis>65.f?"approach":goal>axis+.5f?"recover":"balance";
+        }else phase="finish";
+
+        // Limit pedal velocity, never force engagement at a deadline.
+        const float closing=finishing?.27f:axis>64.f?.395f:.14f;
+        axis=std::clamp(goal,axis-ms*closing,axis+ms*.17f);
+        return int(axis+.5f);
+    }
+};
 struct ClutchRelease {
     enum class Shift {None,Waiting,Returning};
     Shift shift=Shift::None;
     bool held=false,launch=false;
     int gear=0;
-    float progress=0,last_rpm=-1,falling=0;
+    FirstGear first;
+    float progress=0;
     const char *phase="idle";
     uint64_t start=0,last=0;
     static float ease(float t){return t*t*(3.f-2.f*t);}
 
+    int press(){
+        if(!held){*this={};held=true;phase="pressed";}
+        return 100;
+    }
     int update(uint64_t now,bool pressed,bool gas,int selected,int actual,
-               float speed_mps,float rpm,int launch_ms){
+               float velocity,float rpm,int drop_rpm,int throttle){
+        const float speed_mps=std::isfinite(velocity)?std::fabs(velocity):-1.f;
         if(pressed){
-            *this={};held=true;phase="pressed";return 100;
+            press();
+            if(!gas && rpm>=750 && rpm<=1150 && speed_mps>=0 && speed_mps<5)
+                first.idle=rpm;
+            return 100;
         }
         if(!held && !gear)return 0;
         if(held){
@@ -61,6 +110,20 @@ struct ClutchRelease {
             // restart the release or turn a launch into a rolling shift.
             if(gear>0 && !launch && speed_mps>=.01f)
                 shift=actual==gear?Shift::Returning:Shift::Waiting;
+        }
+        if(launch && gear==1){
+            if(now<last || rpm<=0 || speed_mps<0 || actual<-1 || actual>6){
+                *this={};return 0;
+            }
+            const float ms=std::min(50.f,float(now-last));
+            last=now;
+            if(actual!=1){
+                if(first.previous<0 && selected==1){phase="wait-gear";return 100;}
+                *this={};return 0;
+            }
+            const int axis=first.balance(ms,rpm,velocity,throttle,drop_rpm,phase);
+            if(!axis)*this={};
+            return axis;
         }
         // A bare lever tap during return travel must not drop the pedal.
         // Keep the original curve until completion, re-press or a reset.
@@ -82,46 +145,6 @@ struct ClutchRelease {
             const int axis=progress<1.f?int(100.5f-100.f*ease(progress)):0;
             if(!axis)*this={};
             return axis;
-        }
-        if(launch && gear==1){
-            if(actual!=1 && elapsed<180){
-                last=now;phase="wait-gear";return 100;
-            }
-            // In ATS the effective clutch is fully engaged at 10% input.
-            // Move quickly to 32%, then meter torque through 32..10%.
-            constexpr float approach=220.f,tail=100.f;
-            const float contact=float(launch_ms)-tail;
-            const float span=contact-approach;
-            float ms=float(now-last);
-            last=now;
-            if(ms>0 && rpm>=0 && last_rpm>=0){
-                const float fall=std::max(0.f,(last_rpm-rpm)*1000.f/ms);
-                falling+=(fall-falling)*std::min(ms/80.f,1.f);
-            }
-            last_rpm=rpm;
-            if(progress<approach){
-                progress+=ms;
-                phase="approach";
-                if(progress<=approach)return int(100.5f-68.f*ease(progress/approach));
-                ms=progress-approach;progress=approach;
-            }
-            phase="bite";
-            if(progress<contact && gas && rpm>0 && speed_mps>=0 && speed_mps<4 &&
-               elapsed<uint64_t(launch_ms+350)){
-                // React before the low-RPM threshold: the SDK and the
-                // effective clutch trailed the command by several frames.
-                const float limit=approach+span*(.55f+.45f*speed_mps/4.f);
-                if(rpm<1250 || (rpm<2200 && falling>3000)){
-                    phase="recover";
-                    progress=std::max(approach,progress-ms*span/380.f);
-                }else if(rpm>=1800)progress+=ms;
-                else if(progress<limit)progress=std::min(limit,progress+ms);
-                else phase="hold-bite";
-            }else progress+=ms;
-            if(progress>=float(launch_ms)){*this={};return 0;}
-            if(progress<contact)return int(32.5f-22.f*(progress-approach)/span);
-            phase="finish";
-            return int(10.5f-10.f*(progress-contact)/tail);
         }
         // Gear telemetry can lag the lever by a few frames. Keep the pedal
         // down briefly while the new gear settles, even if W is released.

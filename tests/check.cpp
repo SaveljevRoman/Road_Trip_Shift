@@ -475,7 +475,9 @@ int wmain(int argc,wchar_t **argv) {
         speed_valid=true;speed=0;
         frame_end(0,nullptr,nullptr);
     };
-    assert(launch_ms==950);
+    assert(WritePrivateProfileStringW(L"input",L"launch_ms",L"1500",ini.c_str()));
+    load_settings(); // The old release timer must not set the idle target.
+    assert(drop_rpm==80);
     for(char section:{'0','1','2','3','5'}){
         parked_frame(false,false);
         parked_frame(true,true);parked_frame(true,true);
@@ -483,7 +485,7 @@ int wmain(int argc,wchar_t **argv) {
         parked_frame(false,false);
         if(section!='0')tap(section);
         if(section=='2'){tap(VK_RIGHT);assert(draft_brake==21);}
-        if(section=='5'){tap(VK_LEFT);assert(draft_launch==900);}
+        if(section=='5'){tap(VK_LEFT);assert(draft_launch==70);}
         assert(menu==(section=='0'?Menu::Home:section=='1'?Menu::Kickdown:section=='2'?Menu::Brake:
                       section=='5'?Menu::Launch:Menu::Clutch));
         parked_frame(true,false);parked_frame(true,true);parked_frame(true,true);
@@ -491,20 +493,20 @@ int wmain(int argc,wchar_t **argv) {
         assert(brake_tenths==20 && kick_key==VK_LMENU && !clutch_key);
     }
     parked_frame(false,false);
-    assert(launch_ms==950);
+    assert(drop_rpm==80);
     menu=Menu::Home;waiting=false;tap('5');tap(VK_RIGHT);
-    assert(menu==Menu::Launch && settings_text("").find("1000")!=std::string::npos);
-    tap(VK_RETURN);load_settings();assert(menu==Menu::Closed && launch_ms==1000);
+    assert(menu==Menu::Launch && settings_text("").find("90")!=std::string::npos);
+    tap(VK_RETURN);load_settings();assert(menu==Menu::Closed && drop_rpm==90);
     menu=Menu::Home;tap('5');
     for(int i=0;i<30;++i)tap(VK_RIGHT);
-    assert(draft_launch==1500);
+    assert(draft_launch==120);
     for(int i=0;i<30;++i)tap(VK_LEFT);
-    assert(draft_launch==650);
-    tap(VK_ESCAPE);load_settings();assert(launch_ms==1000);
+    assert(draft_launch==40);
+    tap(VK_ESCAPE);load_settings();assert(drop_rpm==90);
     menu=Menu::Home;tap('5');tap(VK_BACK);tap(VK_RETURN);
-    load_settings();assert(launch_ms==950 && brake_tenths==20);
-    assert(!save_launch(600) && !save_launch(651) && !save_launch(1550));
-    puts("PASS: launch adjustment, step, limits, cancel, save and default");
+    load_settings();assert(drop_rpm==80 && brake_tenths==20);
+    assert(!save_launch(30) && !save_launch(81) && !save_launch(130));
+    puts("PASS: idle RPM drop adjustment, step, limits, cancel, save and default");
     // Keep Ctrl held between taps.
     parked_frame(true,true);parked_frame(true,false);parked_frame(true,true);
     assert(menu==Menu::Closed && !shown);

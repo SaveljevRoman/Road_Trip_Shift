@@ -16,7 +16,7 @@
 #include "clutch_report.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.4.24 experimental";
+static constexpr auto VERSION="0.4.25 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -50,7 +50,7 @@ static std::wstring ini;
 static unsigned kick_key,clutch_key,interval=300;
 static bool boost_enabled=true,waiting;
 enum class Menu {Closed,Home,Kickdown,Brake,Clutch,Launch};
-static int launch_ms=roadtrip::default_launch_ms,draft_launch=roadtrip::default_launch_ms;
+static int drop_rpm=roadtrip::default_drop_rpm,draft_launch=roadtrip::default_drop_rpm;
 static Menu menu=Menu::Closed;
 static int draft_brake=default_brake;
 static int delivered[4]={-1,-1,0,0}; // two axes in percent, two ignition buttons
@@ -138,17 +138,17 @@ static bool save_brake(int value) {
     return true;
 }
 static bool valid_launch(int value){
-    return value>=roadtrip::min_launch_ms && value<=roadtrip::max_launch_ms && value%roadtrip::launch_step_ms==0;
+    return value>=roadtrip::min_drop_rpm && value<=roadtrip::max_drop_rpm && value%roadtrip::drop_step_rpm==0;
 }
 static bool save_launch(int value){
-    if(!valid_launch(value) || !WritePrivateProfileStringW(L"input",L"launch_ms",
+    if(!valid_launch(value) || !WritePrivateProfileStringW(L"input",L"idle_drop_rpm",
        std::to_wstring(value).c_str(),ini.c_str()) ||
-       GetPrivateProfileIntW(L"input",L"launch_ms",0,ini.c_str())!=unsigned(value))return false;
-    launch_ms=value;return true;
+       GetPrivateProfileIntW(L"input",L"idle_drop_rpm",0,ini.c_str())!=unsigned(value))return false;
+    drop_rpm=value;return true;
 }
 static void load_settings() {
-    const int duration=GetPrivateProfileIntW(L"input",L"launch_ms",0,ini.c_str());
-    launch_ms=valid_launch(duration)?duration:roadtrip::default_launch_ms;
+    const int drop=GetPrivateProfileIntW(L"input",L"idle_drop_rpm",0,ini.c_str());
+    drop_rpm=valid_launch(drop)?drop:roadtrip::default_drop_rpm;
     brake_tenths=read_brake(default_brake);
     // Older modifiers and unrelated sections never supply a key.
     kick_key=GetPrivateProfileIntW(L"commands",L"kickdown_vk",0,ini.c_str());
@@ -192,7 +192,7 @@ static std::string settings_text(const char *hint) {
     if(menu==Menu::Brake)
         return "Тормоз ["+intensity+"]"+state+"  -/+  Enter: OK  Backspace: 2.0  Esc";
     if(menu==Menu::Launch)
-        return "Старт 1-й ["+std::to_string(draft_launch)+" мс]  -/+  Enter OK  Backspace 950  Esc";
+        return "Старт 1-й, падение ["+std::to_string(draft_launch)+" об/мин]  -/+  Enter OK  Backspace 80  Esc";
     if(menu==Menu::Kickdown)return "Кикдаун ["+key+"]  Новая клавиша / Del / Esc";
     if(menu==Menu::Clutch)return "Сцепление ["+clutch+"]  Новая клавиша / Del / Esc";
     const auto prefix=menu==Menu::Home?"1 Кикдаун [":"Кикдаун [";
@@ -227,7 +227,7 @@ static const char *capture() {
             check_next=0;check_until=GetTickCount64()+30000;
             return "Тест сцепления 30 с";
         }
-        if(candidate=='5'){draft_launch=launch_ms;menu=Menu::Launch;}
+        if(candidate=='5'){draft_launch=drop_rpm;menu=Menu::Launch;}
         else if(candidate=='1')menu=Menu::Kickdown;
         else if(candidate=='3')menu=Menu::Clutch;
         else if(candidate=='2'){draft_brake=brake_tenths.load();menu=Menu::Brake;}
@@ -237,10 +237,10 @@ static const char *capture() {
     if(menu==Menu::Launch){
         switch(candidate){
             case VK_LEFT:case VK_OEM_MINUS:case VK_SUBTRACT:
-                draft_launch=std::max(roadtrip::min_launch_ms,draft_launch-roadtrip::launch_step_ms);return "";
+                draft_launch=std::max(roadtrip::min_drop_rpm,draft_launch-roadtrip::drop_step_rpm);return "";
             case VK_RIGHT:case VK_OEM_PLUS:case VK_ADD:
-                draft_launch=std::min(roadtrip::max_launch_ms,draft_launch+roadtrip::launch_step_ms);return "";
-            case VK_BACK:draft_launch=roadtrip::default_launch_ms;return "";
+                draft_launch=std::min(roadtrip::max_drop_rpm,draft_launch+roadtrip::drop_step_rpm);return "";
+            case VK_BACK:draft_launch=roadtrip::default_drop_rpm;return "";
             case VK_RETURN:
                 if(!save_launch(draft_launch))return "Ошибка записи INI";
                 break;
@@ -396,8 +396,9 @@ static void update_outputs(ULONGLONG now) {
     }
     if(!eligible)controls.release={};
     const int target=eligible?controls.release.update(now,clutch,gas || pedals.throttle>0,
-        lever.gear,engine_gear,speed_valid?std::fabs(speed):-1.f,
-        pedals.running==0 && engine_rpm<600?0.f:engine_rpm,launch_ms):0;
+        lever.gear,engine_gear,speed_valid?speed:NAN,
+        pedals.running==0 && engine_rpm<600?0.f:engine_rpm,drop_rpm,
+        pedals.throttle>=0?pedals.throttle:(gas?50:0)):0;
     const bool start_key=eligible && ignition_available && !matches(start_binding,clutch_key) &&
         keyboard_action_held(start_binding);
     const bool can_start=clutch && speed_valid && std::fabs(speed)<.01f && pedals.running==0 &&
@@ -425,8 +426,10 @@ static void update_outputs(ULONGLONG now) {
             !engine_gear?"neutral":!fully_open?"pedal":!can_start?"rpm-or-engine":
             pedals.electric<0?"no-power-data":!start_key?"idle":start_target?"requested":
             controls.ignition.gear?"waiting":"complete";
-        launch_report.sample(now,clutch,speed_valid?std::fabs(speed)*3.6f:-1.f,engine_rpm,
-            engine_gear,lever.gear,launch_ms,controls.release.phase,target,delivered[1],
+        const int idle=controls.release.launch && controls.release.gear==1?
+            int(controls.release.first.idle+.5f):-1;
+        launch_report.sample(now,clutch,speed_valid?speed*3.6f:NAN,engine_rpm,
+            engine_gear,lever.gear,drop_rpm,idle,controls.release.phase,target,delivered[1],
             clutch_input,clutch_effective,pedals,h_applied.load(),reason,start_target.load(),ignition_sent);
     }else launch_report.cancel();
     bool ok;
@@ -479,8 +482,26 @@ static void SCSAPIFUNC power_input_activity(scs_u8_t active,scs_context_t) {
     power_device_active=active!=0;delivered[0]=delivered[1]=-1;
     delivered[2]=delivered[3]=0;reset_controls();
 }
+// Input is polled on the main thread, sometimes before telemetry frame_end.
+// An existing Viper H session can forward a real second press immediately.
+// Leave release timing, the lever and ignition to the normal telemetry path.
+static void poll_clutch_press() {
+    if(!controls.clutch_armed || controls.release.held || !h_applied || !down(clutch_key))return;
+    if(!enabled || paused || !foreground || menu!=Menu::Closed || !power_device_registered || !power_device_active ||
+       !h_mode || shifter!=Shifter::Manual || !t56 || !h_hook_ready || request==Power)return;
+    const auto actor=h_owner.load();
+    const auto until=h_until.load();
+    if(!actor || actor!=t56_actor || actor!=h_available || GetTickCount64()>=until ||
+       actor!=player_brake_owner())return;
+    DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+    if(pid!=GetCurrentProcessId())return;
+    clutch_target=controls.release.press();
+    power_axis_until=until;
+    request=Clutch;
+}
 static scs_result_t SCSAPIFUNC power_input_event(scs_input_event_t *event,scs_u32_t flags,scs_context_t) {
     if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation)power_input_activity(1,nullptr);
+    else if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame)poll_clutch_press();
     // ATS polls until not_found. Release the old axis before raising the other.
     const auto state=current();
     const int ignition=ignition_available && state==Clutch && h_applied?start_target.load():0;

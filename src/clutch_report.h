@@ -137,7 +137,7 @@ struct LaunchReport:SnapshotLog {
     bool open(const std::wstring &path,const char *build){
         if(!connect(path))return false;
         version=build;active=held=false;number=0;
-        header="version\ttrial\tms\tafter_up_ms\tsim_us\tlaunch_ms\tphase\tgear\tlever\tkmh\trpm\taccel_z_mps2\t"
+        header="version\ttrial\tms\tafter_up_ms\tsim_us\tidle_drop_rpm\tidle_rpm\tphase\tgear\tlever\tkmh\trpm\taccel_z_mps2\t"
                "target_pct\tsent_pct\tinput_pct\teffective_pct\tgas_pct\teffective_gas_pct\tbrake_pct\t"
                "engine_on\telectric_on\tparking\th_applied\tstart_status\tignition_request\tignition_sdk\n";
         // Keep the previous file until this session has data.
@@ -150,13 +150,13 @@ struct LaunchReport:SnapshotLog {
     }
     void close(){cancel();SnapshotLog::close();}
     void sample(ULONGLONG now,bool pressed,float kmh,float rpm,int gear,int lever,
-                int duration,const char *phase,int target,int sent,int input,int effective,
+                int drop,int idle,const char *phase,int target,int sent,int input,int effective,
                 const PedalSample &p,bool applied,const char *status,int ignition,int sdk){
         if(!file)return;
         const bool begin=pressed && !held;
         if(begin){
             cancel();
-            if(kmh<0 || kmh>=18)return;
+            if(!std::isfinite(kmh) || std::fabs(kmh)>=18)return;
             if(attempts.size()>=6)attempts.pop_front();
             attempts.emplace_back();++number;active=held=true;start=now;up=0;
         }
@@ -166,19 +166,24 @@ struct LaunchReport:SnapshotLog {
         const bool changed=begin || release || previous_gear!=gear || previous_running!=p.running ||
             previous_power!=p.electric || previous_ignition!=ignition || previous_sent!=sdk ||
             previous_status!=status;
-        const bool end=!pressed && now-up>=2500;
+        // Retain the slow roll on idle as well as the initial bite.
+        const bool end=!pressed && now-up>=15000;
         auto &rows=attempts.back();
-        if(!changed && !end && (now-last<(pressed?200:15) || (pressed && rows.size()>6500)))return;
+        // Capture the short interval between the button press, SDK input
+        // and actual disengagement. Afterwards keep the sparse hold samples.
+        const unsigned interval=pressed && now-start>200?200:!pressed && now-up>=2500?100:15;
+        if(!changed && !end && (now-last<interval || (pressed && rows.size()>6500)))return;
         if(pressed && rows.size()>12000)return;
+        if(rows.size()>=36000){cancel();return;}
         previous_gear=gear;previous_running=p.running;previous_power=p.electric;
         previous_ignition=ignition;previous_sent=sdk;previous_status=status;last=now;
         char line[384];
         auto actual=gear==INT_MIN?std::string("?"):std::to_string(gear);
         snprintf(line,sizeof line,
-            "%s\t%u\t%llu\t%lld\t%llu\t%d\t%s\t%s\t%d\t%.3f\t%.0f\t%.3f\t"
+            "%s\t%u\t%llu\t%lld\t%llu\t%d\t%d\t%s\t%s\t%d\t%.3f\t%.0f\t%.3f\t"
             "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%d\n",
             version,number,(unsigned long long)(now-start),pressed?-1LL:(long long)(now-up),
-            (unsigned long long)p.sim_us,duration,phase,actual.c_str(),lever,kmh,rpm,p.accel_z,
+            (unsigned long long)p.sim_us,drop,idle,phase,actual.c_str(),lever,kmh,rpm,p.accel_z,
             target,sent,input,effective,p.throttle,p.effective,p.brake,p.running,p.electric,p.parking,
             int(applied),status,ignition,sdk);
         rows+=line;
