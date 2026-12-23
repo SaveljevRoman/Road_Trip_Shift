@@ -26,6 +26,14 @@ static void test_reinit(){
     const auto base_image=(uintptr_t)fixture;
     assert(install_hooks(base_image));
     auto page=thunks;
+    auto reader=original_reader;
+    auto foreign=patches[0].rva;
+    fixture[foreign]^=1;
+    unsigned char other=fixture[foreign];
+    assert(!restore() && applied && fixture[foreign]==other);
+    memcpy(fixture+foreign,patches[0].old,patches[0].n);
+    assert(restore() && !applied);
+    assert(install_hooks(base_image));
     auto used=thunk_memory.used;
     auto n=thunk_memory.allocations;
     DWORD before=0,after=0;
@@ -41,6 +49,7 @@ static void test_reinit(){
     scs_telemetry_shutdown();
     auto shifted=signature_fixture(0x5000);
     assert(!install_hooks((uintptr_t)shifted) && !applied);
+    assert(original_reader==reader);
     assert(VirtualFree(shifted,0,MEM_RELEASE));
     const auto byte=patches[0].rva;
     fixture[byte]^=1;
@@ -55,7 +64,7 @@ static void test_reinit(){
     }
     assert(!binding_worker.live_threads && !clutch_report.writer.live_threads);
     assert(GetProcessHandleCount(GetCurrentProcess(),&after) && after<=before);
-    printf("PASS: 32 SDK reinstalls on synthetic PE, one %llu-byte immutable page, threads 0, handles %lu -> %lu\n",
+    printf("PASS: 32 hook reinstalls on synthetic PE, one %llu-byte immutable page, threads 0, handles %lu -> %lu\n",
            (unsigned long long)thunk_memory.committed_bytes(),before,after);
     thunk_memory.published=false; // never called in this synthetic fixture
     assert(thunk_memory.reset() && !thunk_memory.free_failures);

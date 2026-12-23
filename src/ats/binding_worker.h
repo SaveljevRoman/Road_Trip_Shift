@@ -3,6 +3,7 @@
 #include <atomic>
 #include <string>
 #include <utility>
+#include <memory>
 #include "keyboard_binding.h"
 
 namespace roadtrip {
@@ -33,7 +34,7 @@ public:
 
     bool running() const {return shared!=nullptr;}
     bool start(Source source,Loader loader) {
-        if(shared || !loader)return false;
+        if(shared || !loader || !retiring.expired())return false;
         auto s=new Shared;s->loader=loader;s->source=std::move(source);
         s->wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         if(!s->wake || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,(LPCWSTR)&run,&s->module)) {
@@ -46,9 +47,12 @@ public:
         shared=s;return true;
     }
     // Coalesces: requests made while a read is running produce one more read.
-    void request() {
+    void request(bool invalidate=false) {
         if(!shared)return;
-        AcquireSRWLockExclusive(&shared->lock);shared->pending=true;ReleaseSRWLockExclusive(&shared->lock);
+        AcquireSRWLockExclusive(&shared->lock);
+        if(invalidate){++shared->generation;shared->ready=false;}
+        shared->pending=true;
+        ReleaseSRWLockExclusive(&shared->lock);
         SetEvent(shared->wake);
     }
     // Only the newest finished result is kept.
@@ -67,12 +71,20 @@ public:
         AcquireSRWLockExclusive(&shared->lock);shared->stop=true;ReleaseSRWLockExclusive(&shared->lock);
         SetEvent(shared->wake);
         bool exited=WaitForSingleObject(thread,timeout_ms)==WAIT_OBJECT_0;
+        // A timed-out read keeps its own reference until it finishes. Gate
+        // new starts on that lifetime without keeping a thread handle open.
+        if(!exited){
+            shared->retired=std::make_shared<char>();
+            retiring=shared->retired;
+        }
         CloseHandle(thread);thread=nullptr;
         release(shared);shared=nullptr;
         return exited;
     }
 private:
     struct Shared {
+        unsigned generation=0;
+        std::shared_ptr<char> retired;
         volatile LONG refs=2; // worker thread + owner
         SRWLOCK lock=SRWLOCK_INIT;
         HANDLE wake=nullptr;
@@ -83,6 +95,7 @@ private:
         Source source;
         Result result;
     };
+    std::weak_ptr<char> retiring;
     Shared *shared=nullptr;
     HANDLE thread=nullptr;
     static void release(Shared *s) {
@@ -94,13 +107,14 @@ private:
         for(;;) {
             WaitForSingleObject(s->wake,INFINITE);
             AcquireSRWLockExclusive(&s->lock);
+            const auto generation=s->generation;
             bool stop=s->stop,pending=s->pending;s->pending=false;
             ReleaseSRWLockExclusive(&s->lock);
             if(stop)break;
             if(!pending)continue;
             Result next=s->loader(s->source);
             AcquireSRWLockExclusive(&s->lock);
-            s->result=std::move(next);s->ready=true;
+            if(generation==s->generation){s->result=std::move(next);s->ready=true;}
             ReleaseSRWLockExclusive(&s->lock);
         }
         HMODULE module=s->module;

@@ -322,7 +322,10 @@ static void apply_bindings(roadtrip::BindingLoad next){
 }
 static void refresh_keys(ULONGLONG now) {
     if(reload_bindings || now-last_binding_check>=1000){
-        reload_bindings=false;last_binding_check=now;binding_worker.request();
+        // Drop the previous profile before accepting any new keyboard input.
+        if(reload_bindings && binding_worker.running())apply_bindings({});
+        binding_worker.request(reload_bindings);
+        reload_bindings=false;last_binding_check=now;
     }
     roadtrip::BindingLoad next;
     if(binding_worker.take(next))apply_bindings(std::move(next));
@@ -436,7 +439,9 @@ static bool update_cruise(ULONGLONG now,bool gas,bool stop_key){
         (!retarder_registered || c.retarder==0) && clutch_input==0 && !manual_shift_held();
     const roadtrip::CruiseSample s{speed,c.target,selected,engine_rpm,engine_gear,pedals.effective,clutch_effective};
     const auto previous=cruise.owned;
-    const bool active=cruise.update(now,s,drivetrain,allow,hints_available && gears.higher.semantic && gears.lower.semantic);
+    const bool hints=hints_available && gears.higher.semantic && gears.lower.semantic &&
+                     keyboard_binding.valid && brake_binding.valid;
+    const bool active=cruise.update(now,s,drivetrain,allow,hints);
     if(cruise.owned && cruise.owned!=previous)
         log("Road Trip Shift: cruise upshift observed %d -> %d",cruise.tried,cruise.owned);
     return active;
@@ -554,7 +559,7 @@ static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
         show_settings("Изменить на стоянке");
     }
     if(!enabled)return;
-    if(original_reader && adaptive_var){
+    if(patched && original_reader && adaptive_var){
         const auto value=original_reader(adaptive_var);
         bool changed=selected_valid && std::fabs(selected-value)>0.00001f;
         selected=value;selected_valid=std::isfinite(value);
@@ -602,7 +607,10 @@ static bool poll_hint(scs_input_event_t *event){
        original_reader(adaptive_var)!=cruise.mode || delivered[0]>0 || delivered[1]>0 ||
        delivered[2] || delivered[3] || keyboard_action_held(keyboard_binding) ||
        keyboard_action_held(brake_binding) || manual_shift_held()){
-        cruise.hint=0;cruise.since=0;return false;
+        cruise={};
+        Request state=Cruise;
+        request.compare_exchange_strong(state,Idle);
+        return false;
     }
     hint_button=cruise.hint>0?4:5;
     event->input_index=hint_button;event->value_bool.value=true;

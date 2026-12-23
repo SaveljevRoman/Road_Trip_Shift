@@ -120,7 +120,11 @@ static bool restore() {
     bool ok=true;
     for(unsigned i=patch_count;i>0;--i) {
         Patch &p=patches[i-1];if(!p.live)continue;
-        if(write_code((void*)(base+p.rva),p.old,p.n))p.live=false;else ok=false;
+        auto site=(void*)(base+p.rva);
+        if(!memcmp(site,p.old,p.n)){p.live=false;continue;}
+        // Don't overwrite a site another plugin changed after installation.
+        if(memcmp(site,p.replacement,p.n) || !write_code(site,p.old,p.n)){ok=false;continue;}
+        p.live=false;
     }
     if(ok)applied=0;
     return ok;
@@ -157,7 +161,6 @@ static bool install_hooks(uintptr_t image=(uintptr_t)GetModuleHandleW(nullptr)) 
     static HookSites installed;
     HookSites found;
     h_hook_ready=brake_hook_ready=false;h_available=0;
-    original_reader=nullptr;adaptive_var=nullptr;
     const bool gears_found=roadtrip::resolve_native_sites(image,found.gearbox);
     const bool brake_found=roadtrip::resolve_brake_sites(image,found.brake);
     const bool h_found=brake_found && roadtrip::resolve_h_site(image,found.h_call,found.accessor) &&
@@ -177,15 +180,17 @@ static bool install_hooks(uintptr_t image=(uintptr_t)GetModuleHandleW(nullptr)) 
     }else{
         base=image;
         if(!prepare_stubs(found))return false;
+        // A published stub may still be executing during shutdown or
+        // validation of a subsequent init. Its dependencies are immutable.
+        original_reader=gears_found?(Reader)(base+found.gearbox.reader):nullptr;
+        adaptive_var=gears_found?(void*)(base+found.gearbox.variable):nullptr;
+        original_brake_reader=brake_found?(Reader)(base+found.brake.reader):nullptr;
+        brake_game_root=brake_found?base+found.brake.game_root:0;
+        h_layout_reader=h_found?reinterpret_cast<LayoutReader>(base+found.layout_reader):nullptr;
+        h_accessor=h_found?reinterpret_cast<AutoClutch>(base+found.accessor):nullptr;
         installed=found;
         thunk_memory.published=true;
     }
-    original_reader=gears_found?(Reader)(base+found.gearbox.reader):nullptr;
-    adaptive_var=gears_found?(void*)(base+found.gearbox.variable):nullptr;
-    original_brake_reader=brake_found?(Reader)(base+found.brake.reader):nullptr;
-    brake_game_root=brake_found?base+found.brake.game_root:0;
-    h_layout_reader=h_found?reinterpret_cast<LayoutReader>(base+found.layout_reader):nullptr;
-    h_accessor=h_found?reinterpret_cast<AutoClutch>(base+found.accessor):nullptr;
     for(unsigned i=0;i<patch_count;i++) {
         Patch &p=patches[i];applied=i+1;p.live=true; // include this entry in rollback even if restoring page protection fails
         if(!write_code((void*)(base+p.rva),p.replacement,p.n)){bool restored=restore();log("PATCH FAILED; rollback=%d",restored);return false;}

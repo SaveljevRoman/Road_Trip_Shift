@@ -139,6 +139,8 @@ static void test_load(){
     next.rpm=2263;next.load=40;
     for(int i=0;i<=60;++i)assert(tick(next));
     assert(policy.hint==1);policy.sent(now);
+    high=next;high.gear=0;high.open=100;
+    assert(!tick(high));
     next.rpm=1550;
     assert(tick(next) && policy.hint==-1);
     policy.sent(now);
@@ -219,6 +221,18 @@ static void test_hint_events(){
     pulse(4,false);
     cruise_frame(104.61f,104.61f,3,1590);update_outputs(GetTickCount64());
     pulse(5,true);pulse(5,false);assert(poll(first)==SCS_RESULT_not_found);
+    prepare();pulse(4,true);pulse(4,false);
+    cruise_frame(104.61f,104.61f,3,1550);update_outputs(GetTickCount64());
+    assert(cruise.hint==-1);
+    pressed_keys['S']=true;
+    assert(poll(first)==SCS_RESULT_not_found);
+    pressed_keys['S']=false;
+    assert(current()==Idle && !cruise.owned);
+    cruise_frame(104.61f,104.61f,3,1550);update_outputs(GetTickCount64());
+    assert(poll(first)==SCS_RESULT_not_found);
+    prepare();layout_calls=0;
+    for(int i=0;i<20;i++){cruise_frame(104.61f,104.61f,2);update_outputs(GetTickCount64());}
+    assert(!layout_calls);
     prepare();pressed_keys['S']=true;assert(poll(first)==SCS_RESULT_not_found);
     pressed_keys['S']=false;assert(poll(first)==SCS_RESULT_not_found);
     prepare();focused=false;assert(poll(first)==SCS_RESULT_not_found);focused=true;
@@ -233,6 +247,15 @@ static void test_hint_events(){
     pressed_keys['W']=pressed_keys[VK_LMENU]=false;
     prepare();pulse(4,true);activity(SCS_TELEMETRY_EVENT_paused,nullptr,nullptr);
     pulse(4,false);activity(SCS_TELEMETRY_EVENT_started,nullptr,nullptr);
+    auto saved=brake_binding;
+    brake_binding={};
+    reset_controls();
+    for(int i=0;i<=60;++i){
+        cruise_frame(104.61f,104.61f,2);
+        update_outputs(GetTickCount64()-3000+i*50);
+    }
+    assert(!cruise.hint && current()==Cruise);
+    brake_binding=saved;
     gears.higher.semantic=false;prepare(false);gears=old;
     configure();assert(!drivetrain.idle && current()==Idle);
     selected=prev;frame_start(0,nullptr,nullptr);

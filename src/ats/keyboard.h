@@ -29,9 +29,9 @@ static std::string read_input_file(const std::wstring &path) {
     long size=ftell(file);if(size<0 || size>limit || fseek(file,0,SEEK_SET)){fclose(file);return {};}
     std::string text(size,'\0');size_t read=fread(text.data(),1,text.size(),file);fclose(file);text.resize(read);return text;
 }
-// Reads only bytes appended since the previous check; an unreadable log keeps the known profile.
-static void follow_game_log(roadtrip::BindingSource &source) {
-    FILE *file=_wfopen((source.game_home+L"\\game.log.txt").c_str(),L"rb");if(!file)return;
+// Read only the appended bytes. Unverified profiles cannot supply keys.
+static bool follow_game_log(roadtrip::BindingSource &source) {
+    FILE *file=_wfopen((source.game_home+L"\\game.log.txt").c_str(),L"rb");if(!file)return false;
     std::string chunk(64*1024,'\0');size_t n=fread(chunk.data(),1,64,file);
     long long size=_fseeki64(file,0,SEEK_END)?-1:_ftelli64(file);
     auto &profile_log=source.profile_log;
@@ -40,7 +40,10 @@ static void follow_game_log(roadtrip::BindingSource &source) {
         if(!_fseeki64(file,(long long)profile_log.offset,SEEK_SET))
             while(profile_log.offset<(uint64_t)size && (n=fread(chunk.data(),1,chunk.size(),file))>0)profile_log.feed(chunk.data(),n);
     }
+    // ATS can append more bytes between the size check and the last read.
+    const bool ok=!ferror(file) && size>0 && profile_log.offset>=(uint64_t)size;
     fclose(file);
+    return ok;
 }
 static void init_input_paths(const wchar_t *ini) {
     wchar_t value[MAX_PATH]={};GetPrivateProfileStringW(L"input",L"controls_file",L"",value,MAX_PATH,ini);
@@ -71,17 +74,33 @@ static roadtrip::BindingLoad load_keyboard_binding(roadtrip::BindingSource &sour
         bool absolute=source.controls_override.size()>1 && source.controls_override[1]==L':';
         path=absolute?source.controls_override:source.game_home+L"\\"+source.controls_override;
     } else if(!source.game_home.empty()) {
-        follow_game_log(source);
+        if(!follow_game_log(source))return {};
         const auto &profile=source.profile_log.profile;
         if(!profile.id.empty())path=source.game_home+(profile.steam?L"\\steam_profiles\\":L"\\profiles\\")+
             std::wstring(profile.id.begin(),profile.id.end())+L"\\controls.sii";
     }
     return profile_bindings(read_input_file(path));
 }
+// A scan depends on the active layout, not on this frame. Keep extended
+// scans in the second bank so left and right modifiers remain distinct.
+static unsigned mapped_key(unsigned scan){
+    static HKL previous;
+    static unsigned char keys[512]{};
+    if(previous!=keyboard_layout){
+        previous=keyboard_layout;
+        std::fill_n(keys,512,0);
+    }
+    const unsigned index=(scan&255u)+((scan>>8)==0xe0?256u:0u);
+    if(!keys[index]){
+        const auto key=MapVirtualKeyExW(scan,MAPVK_VSC_TO_VK_EX,keyboard_layout);
+        if(key<255)keys[index]=static_cast<unsigned char>(key);
+    }
+    return keys[index];
+}
 static bool keyboard_action_held(const roadtrip::KeyboardBinding &binding) {
     if(!foreground || !binding.valid)return false;
     for(unsigned scan:binding.scans) {
-        UINT key=MapVirtualKeyExW(scan,MAPVK_VSC_TO_VK_EX,keyboard_layout);
+        UINT key=mapped_key(scan);
         if(key && (GetAsyncKeyState(key)&0x8000))return true;
     }
     return false;
@@ -90,7 +109,7 @@ static bool down(unsigned vk){return vk && vk<255 && (GetAsyncKeyState(vk)&0x800
 static bool matches(const roadtrip::KeyboardBinding &binding,unsigned vk) {
     if(!binding.valid || !vk)return false;
     for(auto scan:binding.scans)
-        if(MapVirtualKeyExW(scan,MAPVK_VSC_TO_VK_EX,keyboard_layout)==vk)return true;
+        if(mapped_key(scan)==vk)return true;
     return false;
 }
 static std::string label(unsigned vk) {

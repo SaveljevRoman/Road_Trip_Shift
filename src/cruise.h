@@ -81,7 +81,10 @@ struct CruiseLogic {
         if(waiting && now-issued>1500)waiting=false;
         // A brief trip through neutral is possible during a real shift. No
         // signal in N, but allow a pending hint to receive its confirmation.
-        if(!s.gear){owned=gear=0;active=false;since=0;return false;}
+        if(!s.gear){
+            if(!waiting)owned=gear=0;
+            active=false;since=0;return false;
+        }
         active=true;
         if(s.gear!=gear){gear=s.gear;owned=0;since=0;}
         if(!hints || !car.idle || unsigned(gear)>car.count || !(s.rpm>0 && s.rpm<car.limit) ||

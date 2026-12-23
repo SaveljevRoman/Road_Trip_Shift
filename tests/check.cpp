@@ -6,6 +6,11 @@ static DWORD simulated_window(HWND,DWORD *pid){
     if(pid)*pid=focused?GetCurrentProcessId():0;
     return GetCurrentThreadId();
 }
+static unsigned layout_calls=0;
+static UINT tracked_map(UINT scan,UINT method,HKL layout){
+    ++layout_calls;return MapVirtualKeyExW(scan,method,layout);
+}
+#define MapVirtualKeyExW tracked_map
 #define GetAsyncKeyState simulated_key
 #define GetWindowThreadProcessId simulated_window
 #include "ats/native_hud.h"
@@ -25,6 +30,7 @@ struct TestHud : NativeHud {
 #define NativeHud TestHud
 #include "road_trip_shift.cpp"
 #undef NativeHud
+#undef MapVirtualKeyExW
 #undef GetAsyncKeyState
 #undef GetWindowThreadProcessId
 #include <cassert>
@@ -107,6 +113,54 @@ static void test_lever_bindings(){
     puts("PASS: profile lever keys, physical alternatives, unsupported and missing mixes fail closed");
 }
 
+static HANDLE binding_started,binding_finish,binding_second;
+static std::atomic<int> binding_round{0};
+static void test_late_profile(){
+    binding_started=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    binding_finish=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    binding_second=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    assert(binding_started && binding_finish && binding_second);
+    assert(binding_worker.start({},[](roadtrip::BindingSource &){
+        const bool old=++binding_round==1;
+        SetEvent(old?binding_started:binding_second);
+        assert(WaitForSingleObject(binding_finish,2000)==WAIT_OBJECT_0);
+        ResetEvent(binding_finish);
+        return profile_bindings(old?gear_profile:"mix gearup `keyboard.u?0`\n");
+    }));
+    apply_bindings(profile_bindings(gear_profile));
+    assert(lever_key(VK_LSHIFT));
+    binding_worker.request();
+    assert(WaitForSingleObject(binding_started,2000)==WAIT_OBJECT_0);
+    reload_bindings=true;refresh_keys(5000);
+    const bool removed=!lever_key(VK_LSHIFT);
+    SetEvent(binding_finish);
+    assert(WaitForSingleObject(binding_second,2000)==WAIT_OBJECT_0);
+    refresh_keys(5001);
+    const bool discarded=!lever_key(VK_LSHIFT);
+    SetEvent(binding_finish);
+    for(int i=0;i<200 && !lever_key('U');++i){Sleep(5);refresh_keys(5002);}
+    assert(binding_worker.stop(2000) && lever_key('U') && !lever_key(VK_LSHIFT));
+    // Stall the loader across shutdown. No second thread may start for
+    // this worker until the old one has left the loader and released it.
+    ResetEvent(binding_started);ResetEvent(binding_finish);
+    auto blocked=[](roadtrip::BindingSource &){
+        SetEvent(binding_started);assert(WaitForSingleObject(binding_finish,2000)==WAIT_OBJECT_0);
+        return roadtrip::BindingLoad{};
+    };
+    assert(binding_worker.start({},blocked));binding_worker.request();
+    assert(WaitForSingleObject(binding_started,2000)==WAIT_OBJECT_0);
+    assert(!binding_worker.stop(0));
+    const bool duplicated=binding_worker.start({},blocked);
+    SetEvent(binding_finish);
+    assert(binding_worker.stop(2000));
+    for(unsigned i=0;i<200 && binding_worker.live_threads;i++)Sleep(5);
+    assert(!binding_worker.live_threads);
+    assert(!duplicated);
+    assert(binding_worker.start({},blocked) && binding_worker.stop(2000));
+    CloseHandle(binding_started);CloseHandle(binding_finish);CloseHandle(binding_second);
+    assert(removed && discarded);
+    puts("PASS: delayed profile A cannot re-enable old gear keys while B is loading");
+}
 static void test_remapped_lever(){
     keyboard_layout=GetKeyboardLayout(0);
     const std::string inputs="mix dforward `keyboard.w?0`\nmix dbackward `keyboard.s?0`\n";
@@ -619,6 +673,6 @@ int wmain(int argc,wchar_t **argv) {
     DeleteFileW(name);
     assert(conflict(VK_F8) && conflict('W') && conflict('S') && !conflict(VK_LMENU));
     puts("PASS: manual/auto transitions, blocked input, double brake + owner, binding changes and legacy INI");
-    test_cruise_cost();test_reinit();
+    test_cruise_cost();test_late_profile();test_reinit();
     return 0;
 }
