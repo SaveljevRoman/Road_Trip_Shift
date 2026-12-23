@@ -53,7 +53,7 @@ public:
     }
     // Only the newest finished result is kept.
     bool take(Result &out) {
-        if(!shared)return false;
+        if(!shared || !shared->ready.load(std::memory_order_acquire))return false;
         AcquireSRWLockExclusive(&shared->lock);
         bool ready=shared->ready;
         if(ready){out=std::move(shared->result);shared->result={};shared->ready=false;}
@@ -77,7 +77,8 @@ private:
         SRWLOCK lock=SRWLOCK_INIT;
         HANDLE wake=nullptr;
         HMODULE module=nullptr;
-        bool stop=false,pending=false,ready=false;
+        bool stop=false,pending=false;
+        std::atomic<bool> ready{false};
         Loader loader=nullptr;
         Source source;
         Result result;

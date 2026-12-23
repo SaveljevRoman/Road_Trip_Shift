@@ -3,6 +3,7 @@
 #include "native_hud.h"
 #include "hook_memory.h"
 #include "native_h.h"
+#include <type_traits>
 static uintptr_t base;
 using Reader=float(*)(void*);
 static Reader original_reader;
@@ -14,10 +15,6 @@ struct Patch {uint32_t rva;unsigned n;unsigned char old[8],replacement[8];bool l
 static Patch patches[32];static unsigned patch_count=0,applied=0;
 static roadtrip::ThunkMemory thunk_memory;
 static unsigned char *&thunks=thunk_memory.data;
-static roadtrip::NativeSites native_sites;
-static bool validate_sites(uintptr_t image) {
-    return roadtrip::resolve_native_sites(image,native_sites);
-}
 static Request current() {
     auto state=request.load();
     if(state!=Idle && (!power_device_active || GetTickCount64()>=power_axis_until.load())) {
@@ -128,50 +125,71 @@ static bool restore() {
     if(ok)applied=0;
     return ok;
 }
-static bool install_hooks() {
-    // Code still pointing at earlier stubs must not receive a second installation.
-    if(applied){log("PREVIOUS HOOKS NOT RESTORED; no hooks");return false;}
-    if(!thunk_memory.reset()){log("Cannot release unpublished stubs; no hooks");return false;}
-    h_hook_ready=false;h_available=0;
-    patch_count=0; // SDK reinit: never overwrite an owned allocation
-    base=(uintptr_t)GetModuleHandleW(nullptr);
-    const bool gears_found=validate_sites(base);
-    roadtrip::BrakeSites brake_sites;
-    const bool brake_found=roadtrip::resolve_brake_sites(base,brake_sites);
+struct HookSites {
+    roadtrip::NativeSites gearbox{};
+    roadtrip::BrakeSites brake{};
     uint32_t h_call=0,accessor=0,layout_call=0,layout_reader=0;
-    const bool h_found=brake_found && roadtrip::resolve_h_site(base,h_call,accessor) &&
-        roadtrip::resolve_h_layout(base,h_call,layout_call,layout_reader);
-    h_layout_reader=h_found?reinterpret_cast<LayoutReader>(base+layout_reader):nullptr;
-    h_accessor=h_found?reinterpret_cast<AutoClutch>(base+accessor):nullptr;
-    if(!gears_found)log("Gearbox instruction patterns missing or ambiguous");
-    if(!brake_found)log("BRAKE_BOOST UNAVAILABLE reason=missing_or_ambiguous_signature");
-    if(!gears_found && !brake_found)return false;
-    if(!thunk_memory.reserve_near(base+(gears_found?native_sites.reads[0]:brake_sites.call))) {
+};
+static bool prepare_stubs(const HookSites &sites){
+    const auto &native_sites=sites.gearbox;
+    const auto &brake_sites=sites.brake;
+    patch_count=0;
+    if(!thunk_memory.reserve_near(base+(native_sites.reader?native_sites.reads[0]:brake_sites.call))) {
         log("Cannot allocate nearby stubs; no hooks applied");return false;
     }
     roadtrip::PreparedThunks prepared(thunk_memory);
-    if(gears_found) {
-        original_reader=(Reader)(base+native_sites.reader);adaptive_var=(void*)(base+native_sites.variable);
+    if(native_sites.reader) {
         void *reader_thunk=abs_jump((void*)&read_mode);
         for(auto r:native_sites.reads)if(!add_call(r,5,reader_thunk))return false;
         for(auto r:native_sites.compares)if(!add_cruise_compare(r))return false;
     }
-    if(brake_found) {
-        original_brake_reader=(Reader)(base+brake_sites.reader);
-        brake_game_root=base+brake_sites.game_root;
-        if(!add_call(brake_sites.call,5,brake_reader_stub()))return false;
-    }
-    if(h_found && (!add_call(h_call,6,h_stub()) || !add_call(layout_call,5,h_layout_stub())))return false;
+    if(brake_sites.call && !add_call(brake_sites.call,5,brake_reader_stub()))return false;
+    if(sites.h_call && (!add_call(sites.h_call,6,h_stub()) || !add_call(sites.layout_call,5,h_layout_stub())))return false;
     DWORD old;if(!VirtualProtect(thunks,thunk_memory.capacity,PAGE_EXECUTE_READ,&old))return false;
     FlushInstructionCache(GetCurrentProcess(),thunks,thunk_memory.capacity);
     HMODULE pinned=nullptr;
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,(LPCWSTR)&read_mode,&pinned))return false;
-    thunk_memory.published=true; // even a failed write/rollback can expose a stub to another thread
+    prepared.keep=true;
+    return true;
+}
+static bool install_hooks(uintptr_t image=(uintptr_t)GetModuleHandleW(nullptr)) {
+    if(applied){log("PREVIOUS HOOKS NOT RESTORED; no hooks");return false;}
+    static HookSites installed;
+    HookSites found;
+    h_hook_ready=brake_hook_ready=false;h_available=0;
+    original_reader=nullptr;adaptive_var=nullptr;
+    const bool gears_found=roadtrip::resolve_native_sites(image,found.gearbox);
+    const bool brake_found=roadtrip::resolve_brake_sites(image,found.brake);
+    const bool h_found=brake_found && roadtrip::resolve_h_site(image,found.h_call,found.accessor) &&
+        roadtrip::resolve_h_layout(image,found.h_call,found.layout_call,found.layout_reader);
+    if(!h_found)found.h_call=found.accessor=found.layout_call=found.layout_reader=0;
+    if(!gears_found)log("Gearbox instruction patterns missing or ambiguous");
+    if(!brake_found)log("BRAKE_BOOST UNAVAILABLE reason=missing_or_ambiguous_signature");
+    if(!gears_found && !brake_found)return false;
+    if(thunk_memory.published){
+        // Reinstall only an identical mapping. Never write into a published page.
+        static_assert(std::has_unique_object_representations_v<HookSites>);
+        if(base!=image || memcmp(&installed,&found,sizeof found))return false;
+        for(unsigned i=0;i<patch_count;++i){
+            const auto &p=patches[i];
+            if(p.live || memcmp((const void*)(image+p.rva),p.old,p.n))return false;
+        }
+    }else{
+        base=image;
+        if(!prepare_stubs(found))return false;
+        installed=found;
+        thunk_memory.published=true;
+    }
+    original_reader=gears_found?(Reader)(base+found.gearbox.reader):nullptr;
+    adaptive_var=gears_found?(void*)(base+found.gearbox.variable):nullptr;
+    original_brake_reader=brake_found?(Reader)(base+found.brake.reader):nullptr;
+    brake_game_root=brake_found?base+found.brake.game_root:0;
+    h_layout_reader=h_found?reinterpret_cast<LayoutReader>(base+found.layout_reader):nullptr;
+    h_accessor=h_found?reinterpret_cast<AutoClutch>(base+found.accessor):nullptr;
     for(unsigned i=0;i<patch_count;i++) {
         Patch &p=patches[i];applied=i+1;p.live=true; // include this entry in rollback even if restoring page protection fails
         if(!write_code((void*)(base+p.rva),p.replacement,p.n)){bool restored=restore();log("PATCH FAILED; rollback=%d",restored);return false;}
     }
-    prepared.keep=true;
     brake_hook_ready=brake_found;h_hook_ready=h_found;
     log("Road Trip Shift: T56 H adapter %s",h_hook_ready?"ready":"unavailable");
     log("HOOKS READY: %u sites resolved by instruction patterns; no version or EXE hash restriction",patch_count);

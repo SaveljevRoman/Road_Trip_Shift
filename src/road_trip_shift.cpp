@@ -17,7 +17,7 @@
 #include "clutch_report.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.4.25 experimental";
+static constexpr auto VERSION="0.5.0 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -75,6 +75,7 @@ struct CruiseInputs {
 };
 static CruiseInputs cruise_inputs;
 static bool motor_registered,retarder_registered,hints_available;
+static unsigned hint_button;
 static float speed,brake,selected;
 static bool speed_valid,brake_sample,selected_valid;
 struct Shortcuts {
@@ -368,6 +369,9 @@ static void SCSAPIFUNC frame_start(scs_event_t,const void *info,scs_context_t) {
     if(start)pedals.sim_us=start->paused_simulation_time;
 }
 static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_context_t context) {
+    // Do not mix a partial set of new readings with last frame's hint.
+    // The full sample is evaluated again at the end of this frame.
+    cruise.hint=0;
     if((intptr_t)context==14 || (intptr_t)context==15){
         if((intptr_t)context==14 && v && v->type==SCS_VALUE_TYPE_bool)
             cruise_inputs.motor=v->value_bool.value!=0;
@@ -422,14 +426,20 @@ static bool update_cruise(ULONGLONG now,bool gas,bool stop_key){
     const auto &c=cruise_inputs;
     const bool running=automatic && pedals.running==1 && speed_valid && engine_rpm>0 &&
                        !gas && pedals.throttle==0;
+    const bool measured=drivetrain.idle>0;
     drivetrain.observe_idle(now,engine_rpm,running && std::fabs(speed)<.05f && pedals.effective==0 &&
                             (engine_gear==0 || clutch_effective>=98));
+    if(!measured && drivetrain.idle>0)log("Road Trip Shift: automatic idle measured %.0f rpm",drivetrain.idle);
     const bool allow=running && c.target>0 && patched && selected_valid && power_device_registered &&
         power_device_active && brake_sample && brake==0 && !stop_key && c.effective_brake==0 &&
         pedals.parking==0 && (!motor_registered || c.motor==0) &&
         (!retarder_registered || c.retarder==0) && clutch_input==0 && !manual_shift_held();
     const roadtrip::CruiseSample s{speed,c.target,selected,engine_rpm,engine_gear,pedals.effective,clutch_effective};
-    return cruise.update(now,s,drivetrain,allow,hints_available && gears.higher.semantic && gears.lower.semantic);
+    const auto previous=cruise.owned;
+    const bool active=cruise.update(now,s,drivetrain,allow,hints_available && gears.higher.semantic && gears.lower.semantic);
+    if(cruise.owned && cruise.owned!=previous)
+        log("Road Trip Shift: cruise upshift observed %d -> %d",cruise.tried,cruise.owned);
+    return active;
 }
 static void update_outputs(ULONGLONG now) {
     const bool stop_key=keyboard_action_held(brake_binding);
@@ -438,7 +448,7 @@ static void update_outputs(ULONGLONG now) {
     auto owner=boost && brake>0?player_brake_owner():0;
     const auto previous=brake_actor.load();
     if(previous && previous!=owner){controls.brake={};owner=0;}
-    brake_actor=owner;
+    if(previous!=owner)brake_actor=owner;
 
     const bool held=down(kick_key);
     const bool gas=keyboard_action_held(keyboard_binding);
@@ -453,7 +463,7 @@ static void update_outputs(ULONGLONG now) {
     if(actor && !t56_actor)t56_actor=actor;
     const bool eligible=actor && actor==t56_actor && actor==h_available.load();
     const bool clutch=controls.clutch(eligible,clutch_down,eligible);
-    if(!eligible)release_h();
+    if(!eligible){if(h_mode)release_h();}
     else {
         const bool up=keyboard_action_held(gears.up);
         const bool lower=keyboard_action_held(gears.down);
@@ -557,7 +567,7 @@ static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
 
 static void SCSAPIFUNC power_input_activity(scs_u8_t active,scs_context_t) {
     power_device_active=active!=0;delivered[0]=delivered[1]=-1;
-    delivered[2]=delivered[3]=0;reset_controls();
+    delivered[2]=delivered[3]=0;hint_button=0;reset_controls();
 }
 // Input is polled on the main thread, sometimes before telemetry frame_end.
 // An existing Viper H session can forward a real second press immediately.
@@ -576,9 +586,37 @@ static void poll_clutch_press() {
     power_axis_until=until;
     request=Clutch;
 }
+// A button pulse lasts one device frame. Keep the release even if
+// pause, focus loss or a change to manual has cancelled the request.
+static bool poll_hint(scs_input_event_t *event){
+    if(hint_button){
+        event->input_index=hint_button;event->value_bool.value=false;
+        hint_button=0;return true;
+    }
+    if(!cruise.hint)return false;
+    const auto now=GetTickCount64();
+    DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+    if(now<cruise.last || now-cruise.last>=100 || !hints_available || current()!=Cruise ||
+       !enabled || paused || shifter!=Shifter::Automatic || h_mode || menu!=Menu::Closed ||
+       pid!=GetCurrentProcessId() || !original_reader || !adaptive_var ||
+       original_reader(adaptive_var)!=cruise.mode || delivered[0]>0 || delivered[1]>0 ||
+       delivered[2] || delivered[3] || keyboard_action_held(keyboard_binding) ||
+       keyboard_action_held(brake_binding) || manual_shift_held()){
+        cruise.hint=0;cruise.since=0;return false;
+    }
+    hint_button=cruise.hint>0?4:5;
+    event->input_index=hint_button;event->value_bool.value=true;
+    log("Road Trip Shift: cruise hint %s from %d target %.1f km/h, floor %.0f rpm",
+        cruise.hint>0?"up":"down",cruise.gear,cruise.target*3.6f,2*drivetrain.idle);
+    cruise.sent(now);
+    return true;
+}
 static scs_result_t SCSAPIFUNC power_input_event(scs_input_event_t *event,scs_u32_t flags,scs_context_t) {
     if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation)power_input_activity(1,nullptr);
-    else if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame)poll_clutch_press();
+    else if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame){
+        poll_clutch_press();
+        if(poll_hint(event))return SCS_RESULT_ok;
+    }
     // ATS polls until not_found. Release the old axis before raising the other.
     const auto state=current();
     const int ignition=ignition_available && state==Clutch && h_applied?start_target.load():0;
@@ -603,12 +641,20 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_input_init(scs_u32_t version,
         {"aforward","Kickdown",SCS_VALUE_TYPE_float,0},
         {"clutch","Clutch",SCS_VALUE_TYPE_float,0},
         {"ignitionon","Ignition on",SCS_VALUE_TYPE_bool,0},
-        {"ignitionstrt","Starter",SCS_VALUE_TYPE_bool,0}
+        {"ignitionstrt","Starter",SCS_VALUE_TYPE_bool,0},
+        {"gearuphint","Cruise upshift",SCS_VALUE_TYPE_bool,0},
+        {"geardownhint","Cruise downshift",SCS_VALUE_TYPE_bool,0}
     };
     static const scs_input_device_t device={"road_trip_shift","Road Trip Shift",SCS_INPUT_DEVICE_TYPE_semantical,
-        4,axes,nullptr,power_input_activity,power_input_event};
+        6,axes,nullptr,power_input_activity,power_input_event};
     power_input_activity(0,nullptr);
     auto result=api->register_device(&device);
+    hints_available=result==SCS_RESULT_ok;
+    if(!hints_available){
+        static const scs_input_device_t no_hints={"road_trip_shift","Road Trip Shift",SCS_INPUT_DEVICE_TYPE_semantical,
+            4,axes,nullptr,power_input_activity,power_input_event};
+        result=api->register_device(&no_hints);
+    }
     ignition_available=result==SCS_RESULT_ok;
     if(!ignition_available){
         // Keep the original axes available if this SDK rejects either button.
@@ -620,7 +666,7 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_input_init(scs_u32_t version,
     return result;
 }
 extern "C" __declspec(dllexport) SCSAPI_VOID scs_input_shutdown() {
-    ignition_available=power_device_registered=false;power_input_activity(0,nullptr);
+    hints_available=ignition_available=power_device_registered=false;power_input_activity(0,nullptr);
 }
 extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t version,const scs_telemetry_init_params_t *params) {
     if(!params || SCS_GET_MAJOR_VERSION(version)!=1)return SCS_RESULT_unsupported;

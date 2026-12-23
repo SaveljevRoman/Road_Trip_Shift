@@ -21,8 +21,62 @@ static unsigned char *signature_fixture(uint32_t shift) {
     }
     return memory;
 }
+static void test_reinit(){
+    auto fixture=signature_fixture(0);
+    const auto base_image=(uintptr_t)fixture;
+    assert(install_hooks(base_image));
+    auto page=thunks;
+    auto used=thunk_memory.used;
+    auto n=thunk_memory.allocations;
+    DWORD before=0,after=0;
+    assert(GetProcessHandleCount(GetCurrentProcess(),&before));
+    for(unsigned i=0;i<32;++i){
+        scs_telemetry_shutdown();
+        assert(applied==0 && !thunk_memory.free_failures);
+        assert(install_hooks(base_image));
+        assert(thunks==page && thunk_memory.used==used && thunk_memory.allocations==n);
+        assert(thunk_memory.committed_bytes()==thunk_memory.page_size);
+        assert(!install_hooks(base_image)); // active hooks stay intact
+    }
+    scs_telemetry_shutdown();
+    auto shifted=signature_fixture(0x5000);
+    assert(!install_hooks((uintptr_t)shifted) && !applied);
+    assert(VirtualFree(shifted,0,MEM_RELEASE));
+    const auto byte=patches[0].rva;
+    fixture[byte]^=1;
+    assert(!install_hooks(base_image) && !applied);
+    fixture[byte]^=1;
+    assert(install_hooks(base_image));
+    scs_telemetry_shutdown();
+    for(unsigned i=0;i<16;++i){
+        assert(binding_worker.start({},[](roadtrip::BindingSource &){return roadtrip::BindingLoad{};}));
+        binding_worker.request();
+        assert(binding_worker.stop(2000));
+    }
+    assert(!binding_worker.live_threads && !clutch_report.writer.live_threads);
+    assert(GetProcessHandleCount(GetCurrentProcess(),&after) && after<=before);
+    printf("PASS: 32 SDK reinstalls on synthetic PE, one %llu-byte immutable page, threads 0, handles %lu -> %lu\n",
+           (unsigned long long)thunk_memory.committed_bytes(),before,after);
+    thunk_memory.published=false; // never called in this synthetic fixture
+    assert(thunk_memory.reset() && !thunk_memory.free_failures);
+    assert(VirtualFree(fixture,0,MEM_RELEASE));
+}
+static void test_owned_memory(){
+    roadtrip::ThunkMemory mem;
+    assert(mem.reserve_near((uintptr_t)&test_owned_memory));
+    auto page=mem.data;
+    mem.published=true;
+    for(int i=0;i<32;++i){
+        assert(mem.reset());
+        assert(mem.data==page && mem.committed_bytes()==mem.page_size && mem.allocations==1);
+        assert(!mem.take(10)); // published code can no longer be changed
+    }
+    mem.published=false; // artificial fixture only
+    assert(mem.reset() && !mem.committed_bytes() && !mem.free_failures);
+}
 static void test_signature_resolution() {
-    assert(!validate_sites(0));
+    roadtrip::NativeSites empty;
+    assert(!roadtrip::resolve_native_sites(0,empty));
     auto first=signature_fixture(0);auto shifted=signature_fixture(0x5000);
     roadtrip::NativeSites a,b;
     assert(roadtrip::resolve_native_sites((uintptr_t)first,a));

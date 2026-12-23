@@ -133,7 +133,7 @@ static void test_cruise() {
     // Synthesise a stock CMP followed by SETE. Never run the game image.
     auto page=(unsigned char*)VirtualAlloc(nullptr,4096,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);
     assert(page);
-    base=(uintptr_t)page;thunks=page;thunk_memory.capacity=2048;
+    base=(uintptr_t)page;thunks=page;thunk_memory.capacity=2048;thunk_memory.allocated_bytes+=2048;
     unsigned char actor[0x210]={};
     const unsigned char variants[][7]={{0x80,0xB9,4,2,0,0,0},{0x80,0xB8,4,2,0,0,0},{0x44,0x38,0xB1,4,2,0,0}};
     using Probe=int(*)(void*);
@@ -240,6 +240,7 @@ static void test_cruise() {
     configure("arcade");expected=Shifter::Automatic;frame(false,false,false);
     configure("automatic");frame(false,false,false);
     test_adaptive(probes,actor,selected);
+    test_hint_events();
     configure("unknown");frame(false,false,false);
     configure("manual");frame(false,false,false);
     puts("PASS: confirmed automatic/manual changes, color, priority over program, no guessed/duplicate notices");
@@ -418,7 +419,9 @@ static void test_cruise() {
     puts("PASS: W + Alt, double W then Alt, brake, release, pause, expiry, full SDK axis, High Power, 3 cruise comparisons and restoration");
 }
 static scs_result_t SCSAPIFUNC verify_device(const scs_input_device_t *device){
-    assert(device->type==SCS_INPUT_DEVICE_TYPE_semantical && device->input_count==4);
+    assert(device->type==SCS_INPUT_DEVICE_TYPE_semantical && device->input_count==6);
+    assert(!strcmp(device->inputs[4].name,"gearuphint") && device->inputs[4].value_type==SCS_VALUE_TYPE_bool);
+    assert(!strcmp(device->inputs[5].name,"geardownhint") && device->inputs[5].value_type==SCS_VALUE_TYPE_bool);
     assert(!strcmp(device->inputs[2].name,"ignitionon") && device->inputs[2].value_type==SCS_VALUE_TYPE_bool);
     assert(!strcmp(device->inputs[3].name,"ignitionstrt") && device->inputs[3].value_type==SCS_VALUE_TYPE_bool);
     assert(!strcmp(device->inputs[1].name,"clutch") && device->inputs[1].value_type==SCS_VALUE_TYPE_float);
@@ -426,7 +429,7 @@ static scs_result_t SCSAPIFUNC verify_device(const scs_input_device_t *device){
     return SCS_RESULT_ok;
 }
 static scs_result_t SCSAPIFUNC accept_axes_only(const scs_input_device_t *device){
-    if(device->input_count==4)return SCS_RESULT_unsupported;
+    if(device->input_count==6 || device->input_count==4)return SCS_RESULT_unsupported;
     assert(device->input_count==2);
     return SCS_RESULT_ok;
 }
@@ -434,19 +437,25 @@ int wmain(int argc,wchar_t **argv) {
     scs_input_init_params_v100_t api{};
     api.common.game_id="ats";api.register_device=accept_axes_only;
     assert(scs_input_init(SCS_INPUT_VERSION_1_00,&api)==SCS_RESULT_ok);
-    assert(!ignition_available);
+    assert(!ignition_available && !hints_available);
+    scs_input_shutdown();
+    api.register_device=[](const scs_input_device_t *d)->scs_result_t{
+        return d->input_count==4?SCS_RESULT_ok:SCS_RESULT_unsupported;
+    };
+    assert(scs_input_init(SCS_INPUT_VERSION_1_00,&api)==SCS_RESULT_ok && ignition_available && !hints_available);
     scs_input_shutdown();
     api.register_device=verify_device;
     assert(scs_input_init(SCS_INPUT_VERSION_1_00,&api)==SCS_RESULT_ok);
-    assert(ignition_available);
-    test_signature_resolution();test_lever_bindings();test_remapped_lever();test_load();test_cruise();
+    assert(ignition_available && hints_available);
+    test_owned_memory();test_signature_resolution();test_lever_bindings();test_remapped_lever();test_load();test_cruise();
     scs_input_shutdown();
     assert(argc==1 || argc==2);
     if(argc==2) {
         // Map PE sections as resources: no game code, imports or entrypoint run.
         HMODULE image=LoadLibraryExW(argv[1],nullptr,LOAD_LIBRARY_AS_IMAGE_RESOURCE|LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE);
         assert(image);uintptr_t mapped=(uintptr_t)image&~(uintptr_t)3;
-        assert(validate_sites(mapped));
+        roadtrip::NativeSites native;
+        assert(roadtrip::resolve_native_sites(mapped,native));
         uint32_t gate=0,accessor=0;
         assert(roadtrip::resolve_h_site(mapped,gate,accessor) && gate && accessor);
         assert(!memcmp((void*)(mapped+gate),"\xff\x90\x88\x00\x00\x00",6));
@@ -610,5 +619,6 @@ int wmain(int argc,wchar_t **argv) {
     DeleteFileW(name);
     assert(conflict(VK_F8) && conflict('W') && conflict('S') && !conflict(VK_LMENU));
     puts("PASS: manual/auto transitions, blocked input, double brake + owner, binding changes and legacy INI");
+    test_cruise_cost();test_reinit();
     return 0;
 }

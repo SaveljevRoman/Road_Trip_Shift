@@ -43,8 +43,12 @@ struct SnapshotLog {
         return false;
     }
     void publish(){
-        std::string data=header;
-        for(auto &attempt:attempts)data+=attempt;
+        size_t bytes=header.size();
+        for(const auto &attempt:attempts)bytes+=attempt.size();
+        std::string data;
+        data.reserve(bytes);
+        data+=header;
+        for(const auto &attempt:attempts)data+=attempt;
         AcquireSRWLockExclusive(&file->lock);
         data.swap(file->pending);
         ReleaseSRWLockExclusive(&file->lock);

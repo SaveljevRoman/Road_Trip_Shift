@@ -62,7 +62,8 @@ struct CruiseLogic {
     // Only an actual SDK rising edge starts a confirmation window.
     void sent(uint64_t now){
         if(hint>0){tried=gear;issued=now;waiting=true;}
-        owned=0;since=0;hint=0;
+        else {owned=0;waiting=false;}
+        since=0;hint=0;
     }
     bool update(uint64_t now,const CruiseSample &s,const Drivetrain &car,bool eligible,bool hints){
         const bool economy=std::fabs(s.mode-economy_mode)<.001f;
@@ -91,13 +92,13 @@ struct CruiseLogic {
             waiting=false;
             if(gear>tried)owned=gear;
         }
-        if(s.open>2 || s.load==0 || waiting){since=0;return true;}
+        if(s.open>2 || s.load==0){since=0;return true;}
         // Recovery is limited to the confirmed gear after our own request.
         if(owned && s.rpm<2.f*car.idle && gear>1){
             if(s.rpm*car.ratio[gear-2]/car.ratio[gear-1]<.9f*car.limit)hint=-1;
             since=0;return true;
         }
-        if(gear<=tried || unsigned(gear)>=car.count || std::fabs(s.speed-target)>.01f*target){
+        if(waiting || gear<=tried || unsigned(gear)>=car.count || std::fabs(s.speed-target)>.01f*target){
             since=0;return true;
         }
         const float k=car.ratio[gear]/car.ratio[gear-1];

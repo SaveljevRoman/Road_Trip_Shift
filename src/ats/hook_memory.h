@@ -9,8 +9,8 @@ namespace roadtrip {
 struct ThunkMemory {
     unsigned char *data=nullptr;
     size_t capacity=0,used=0,page_size=0,granularity=0;
-    uint64_t allocated_bytes=0,freed_bytes=0,retained_bytes=0;
-    unsigned allocations=0,frees=0,retained_blocks=0,free_failures=0;
+    uint64_t allocated_bytes=0,freed_bytes=0;
+    unsigned allocations=0,frees=0,free_failures=0;
     bool published=false;
     ThunkMemory() {SYSTEM_INFO s;GetSystemInfo(&s);page_size=s.dwPageSize;granularity=s.dwAllocationGranularity;}
     ThunkMemory(const ThunkMemory&)=delete;
@@ -18,16 +18,14 @@ struct ThunkMemory {
     ~ThunkMemory(){reset();}
     uint64_t committed_bytes() const {return allocated_bytes-freed_bytes;}
     bool reset() {
-        if(!data)return true;
-        if(published){retained_bytes+=capacity;++retained_blocks;}
-        else {
-            if(!VirtualFree(data,0,MEM_RELEASE)){++free_failures;return false;}
-            freed_bytes+=capacity;++frees;
-        }
+        // One immutable page stays reachable across SDK reinitialization.
+        if(!data || published)return true;
+        if(!VirtualFree(data,0,MEM_RELEASE)){++free_failures;return false;}
+        freed_bytes+=capacity;++frees;
         data=nullptr;capacity=used=0;published=false;return true;
     }
     bool reserve_near(uintptr_t around) {
-        if(!reset() || !page_size || !granularity)return false;
+        if(published || !reset() || !page_size || !granularity)return false;
         // Relative CALL has a signed 32-bit displacement. Stay within half
         // that reach so any hook in this code region remains reachable.
         const uintptr_t reach=(uintptr_t)INT32_MAX/2;
@@ -43,7 +41,7 @@ struct ThunkMemory {
         return false;
     }
     unsigned char *take(size_t size) {
-        if(!data || used>capacity || size>capacity-used)return nullptr;
+        if(published || !data || used>capacity || size>capacity-used)return nullptr;
         auto p=data+used;used+=size;return p;
     }
 };
