@@ -66,7 +66,15 @@ struct SnapshotLog {
     }
 };
 
+struct CruiseInputs {
+    float target=-1,effective_brake=-1;
+    int motor=-1,retarder=-1;
+};
+
 struct ClutchReport:SnapshotLog {
+    float previous_target=-1;
+    int previous_gear=INT_MIN;
+    ULONGLONG previous_time=0;
     ULONGLONG start=0,after=0;
     unsigned step=0;
     bool held=false;
@@ -74,15 +82,17 @@ struct ClutchReport:SnapshotLog {
 
     bool open(const std::wstring &path,const char *version){
         if(!connect(path))return false;
-        held=false;after=0;
+        held=false;after=0;previous_time=0;
         header=std::string("Road Trip Shift ")+version+
             " | clutch check | -1 = no signal, ? = unavailable\n"
             "ms event mode device armed request sdk input_pct effective_pct gear rpm kmh h_state lever applied model "
-            "target_pct sent_pct throttle_pct effective_throttle_pct brake_pct engine_on parking electric_on ignition_request ignition_sdk\n";
+            "target_pct sent_pct throttle_pct effective_throttle_pct brake_pct engine_on parking electric_on ignition_request ignition_sdk "
+            "cc_prev_kmh cc_kmh effective_brake_pct motor_brake retarder\n";
         publish();
         return true;
     }
     void cancel(){
+        previous_time=0;
         if(!file || (!held && !after))return;
         attempts.back()+="reset\n";
         held=false;after=0;publish();
@@ -90,8 +100,15 @@ struct ClutchReport:SnapshotLog {
     void sample(ULONGLONG now,bool pressed,const char *mode,bool active,bool armed,
                 bool requested,int sent,int input,int effective,int gear,float rpm,float speed,
                 const char *state,int lever,bool applied,const char *model,
-                int target,const PedalSample &pedals,const char *shift,int ignition,int sent_ignition){
+                int target,const PedalSample &pedals,const char *shift,int ignition,int sent_ignition,
+                const CruiseInputs &cc){
         if(!file)return;
+        // The input poll can precede this frame's telemetry. Keep exactly
+        // one preceding sample so a cancellation on the first press is visible.
+        const bool recent=previous_time && now>=previous_time && now-previous_time<250;
+        const float before=recent?previous_target:-1.f;
+        const bool neutral=recent && previous_gear>0 && gear==0;
+        previous_time=now;previous_target=cc.target;previous_gear=gear;
         const char *event=nullptr;
         const bool attempt=shift && !strcmp(shift,"attempt");
         if((pressed && !held) || attempt){
@@ -115,15 +132,22 @@ struct ClutchReport:SnapshotLog {
             if(shift)event=shift;
             if(step==count)after=0;
         }
+        if(!event && (held || after)){
+            if(before>0 && cc.target==0)event="cc-off";
+            else if(before==0 && cc.target>0)event="cc-on";
+            else if(neutral && cc.target>0)event="neutral";
+        }
         last_engine=pedals.running;last_power=pedals.electric;
         if(!event || attempts.back().size()>=8192)return;
-        char line[320];
+        char line[384];
         auto gear_text=gear==INT_MIN?std::string("?"):std::to_string(gear);
-        snprintf(line,sizeof line,"%llu %s %s %d %d %d %d %d %d %s %.0f %.1f %s %d %d %s %d %d %d %d %d %d %d %d %d %d\n",
+        snprintf(line,sizeof line,"%llu %s %s %d %d %d %d %d %d %s %.0f %.1f %s %d %d %s %d %d %d %d %d %d %d %d %d %d %.1f %.1f %d %d %d\n",
                  (unsigned long long)(now-start),event,mode,int(active),int(armed),
                  int(requested),sent>0?1:sent,input,effective,gear_text.c_str(),rpm,speed,state,lever,int(applied),model,
                  target,sent,pedals.throttle,pedals.effective,pedals.brake,pedals.running,pedals.parking,
-                 pedals.electric,ignition,sent_ignition);
+                 pedals.electric,ignition,sent_ignition,
+                 before>=0?before*3.6f:-1.f,cc.target>=0?cc.target*3.6f:-1.f,
+                 cc.effective_brake>=0?int(cc.effective_brake*100+.5f):-1,cc.motor,cc.retarder);
         attempts.back()+=line;
         publish();
     }

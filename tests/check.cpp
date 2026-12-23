@@ -444,14 +444,16 @@ static void test_cruise() {
     size_t count=0;
     for(auto pos=report.find("down ");pos!=std::string::npos;pos=report.find("down ",pos+1))++count;
     assert(report.find("virtual")!=std::string::npos);
-    assert(report.find(" 100 62 13 1 0 1 0 0\n")!=std::string::npos);
+    assert(report.find(" 100 62 13 1 0 1 0 0 -1.0 -1.0 -1 -1 -1\n")!=std::string::npos);
     assert(report.find("follow H")!=std::string::npos);
-    assert(report.find(" -1 -1 -1 -1 -1 -1 0 0\n")!=std::string::npos);
+    assert(report.find(" -1 -1 -1 -1 -1 -1 0 0 -1.0 -1.0 -1 -1 -1\n")!=std::string::npos);
     assert(count==6 && DeleteFileW(name));
     puts("PASS: live clutch file, automatic suppression, manual SDK/input/effective mismatch, release, last six attempts");
     kick_key=clutch_key=VK_LMENU;
     configure("hshifter");bench.prepare();
     test_h_adapter(page+3000,bench);
+    test_pause_gear(bench);
+    test_h_cruise_report(bench);
     test_in_gear_start(bench);
     bench.prepare();
     test_viper_start(bench,w);

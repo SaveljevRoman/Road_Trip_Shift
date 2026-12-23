@@ -17,7 +17,7 @@
 #include "clutch_report.h"
 #include "ats/keyboard_binding.h"
 
-static constexpr auto VERSION="0.5.0 experimental";
+static constexpr auto VERSION="0.5.1 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -69,11 +69,7 @@ static int clutch_input=-1,clutch_effective=-1;
 static roadtrip::Controls controls;
 static roadtrip::Drivetrain drivetrain;
 static roadtrip::CruiseLogic cruise;
-struct CruiseInputs {
-    float target=-1,effective_brake=-1;
-    int motor=-1,retarder=-1;
-};
-static CruiseInputs cruise_inputs;
+static roadtrip::CruiseInputs cruise_inputs;
 static bool motor_registered,retarder_registered,hints_available;
 static unsigned hint_button;
 static float speed,brake,selected;
@@ -139,13 +135,43 @@ static void show_program() {
     else if(std::fabs(selected-roadtrip::high_power)<0.001f)show("<color value=FF6666FF>КПП: High Power</color>");
     else show(std::fabs(selected)<0.001f?"КПП: адаптация выкл.":"КПП: другой режим");
 }
-static void reset_controls() {
+// The H slot is a persistent lever position. Only a settled slot confirmed
+// by this vehicle may outlive a pause. No pedal, tap, retry or starter does.
+struct PausedLever {
+    uintptr_t owner=0;
+    int gear=0;
+    bool from_pause=false;
+    ULONGLONG until=0;
+};
+static PausedLever saved_lever;
+static void remember_lever(){
+    if(!saved_lever.owner && !paused && enabled && foreground && power_device_active &&
+       h_mode && t56 && h_applied && t56_actor && h_owner==t56_actor && h_available==t56_actor &&
+       GetTickCount64()<h_until && lever.engaged && !lever.trying && !clutch_target &&
+       !controls.release.held && engine_gear && engine_gear==lever.gear && h_gear==engine_gear)
+        saved_lever={t56_actor,engine_gear,false,h_until.load()};
+}
+// The first native slot poll can precede the first unpaused telemetry frame.
+static void prime_lever(){
+    if(paused || !power_device_active || !saved_lever.from_pause)return;
+    const auto actor=saved_lever.owner;
+    DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+    if(GetTickCount64()>=saved_lever.until || !enabled || !foreground || pid!=GetCurrentProcessId() ||
+       !h_mode || !t56 ||
+       !h_hook_ready || !clutch_key || actor!=t56_actor || actor!=h_available ||
+       actor!=player_brake_owner()){
+        saved_lever={};return;
+    }
+    h_gear=saved_lever.gear;h_until=saved_lever.until;h_owner=actor;
+}
+static void reset_controls(bool keep_lever=false) {
+    if(!keep_lever)saved_lever={};
     clutch_report.cancel();launch_report.cancel();release_h();
     request=Idle;power_axis_until=0;clutch_target=0;start_target=0;
     brake_actor=0;controls={};cruise={};drivetrain.candidate=0;
 }
-static void leave_drive() {
-    reset_controls();
+static void leave_drive(bool keep_lever=false) {
+    reset_controls(keep_lever);
     menu=Menu::Closed;waiting=false;
     edit_key={};toggle_key={};reload_key={};
     hide();
@@ -312,8 +338,16 @@ static const char *capture() {
 static void apply_bindings(roadtrip::BindingLoad next){
     if(next.binding.scans!=keyboard_binding.scans || next.brake_binding.scans!=brake_binding.scans ||
        next.gears.up.scans!=gears.up.scans || next.gears.down.scans!=gears.down.scans ||
-       next.gears.neutral.scans!=gears.neutral.scans)
-        reset_controls();
+       next.gears.neutral.scans!=gears.neutral.scans){
+        // Profile refresh goes through an empty binding set after resume.
+        // Discard pending key edges but keep the already restored H position.
+        const int gear=lever.engaged && !lever.trying && !clutch_target && t56_actor &&
+                       h_owner==t56_actor && h_available==t56_actor && h_gear==lever.gear &&
+                       (!engine_gear || engine_gear==lever.gear) ? lever.gear:0;
+        reset_controls(true);
+        if(gear){lever.gear=gear;lever.engaged=true;}
+        else if(saved_lever.owner)prime_lever();
+    }
     keyboard_binding=std::move(next.binding);
     brake_binding=std::move(next.brake_binding);
     gears=std::move(next.gears);
@@ -360,8 +394,17 @@ static void SCSAPIFUNC configuration(scs_event_t,const void *info,scs_context_t)
     leave_drive();reload_bindings=true;
 }
 static void SCSAPIFUNC activity(scs_event_t event,const void*,scs_context_t) {
-    paused=event==SCS_TELEMETRY_EVENT_paused;
-    leave_drive();reload_bindings=true;
+    const bool stop=event==SCS_TELEMETRY_EVENT_paused;
+    if(stop){
+        remember_lever();
+        if(saved_lever.owner && !saved_lever.from_pause){
+            if(GetTickCount64()<saved_lever.until)saved_lever.from_pause=true;
+            else saved_lever={};
+        }
+    }else if(saved_lever.from_pause)saved_lever.until=GetTickCount64()+250;
+    paused=stop;
+    leave_drive(true);reload_bindings=true;
+    if(!paused)prime_lever();
 }
 static void SCSAPIFUNC frame_start(scs_event_t,const void *info,scs_context_t) {
     auto start=static_cast<const scs_telemetry_frame_start_t*>(info);
@@ -467,6 +510,17 @@ static void update_outputs(ULONGLONG now) {
     auto actor=candidate?player_brake_owner():0;
     if(actor && !t56_actor)t56_actor=actor;
     const bool eligible=actor && actor==t56_actor && actor==h_available.load();
+    if(saved_lever.owner && !paused){
+        if(!saved_lever.from_pause || now>=saved_lever.until ||
+           (power_device_active && (!eligible || actor!=saved_lever.owner))){
+            release_h();saved_lever={};
+        }else if(power_device_active && engine_gear!=INT_MIN){
+            if(!engine_gear || engine_gear==saved_lever.gear){
+                lever.gear=saved_lever.gear;lever.engaged=true;
+            }else release_h();
+            saved_lever={};
+        }
+    }
     const bool clutch=controls.clutch(eligible,clutch_down,eligible);
     if(!eligible){if(h_mode)release_h();}
     else {
@@ -509,7 +563,7 @@ static void update_outputs(ULONGLONG now) {
                          controls.clutch_armed,clutch,delivered[1],clutch_input,clutch_effective,
                          engine_gear,engine_rpm,speed_valid?std::fabs(speed)*3.6f:-1.f,
                          status,lever.gear,h_applied.load(),h_mode?model_id:"-",target,pedals,
-                         lever.event,start_target.load(),ignition_sent);
+                         lever.event,start_target.load(),ignition_sent,cruise_inputs);
     if(eligible){
         const char *reason=!ignition_available?"no-device":!start_binding.valid?"no-binding":
             !clutch?"released":pedals.running==1?"running":!speed_valid?"no-speed":
@@ -533,7 +587,7 @@ static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
     // Compare the final SDK state for this frame, never infer it from key timing.
     const bool switched=last_shifter!=Shifter::Unknown && shifter!=Shifter::Unknown && last_shifter!=shifter;
     last_shifter=shifter;
-    if(paused || !foreground){leave_drive();reload_bindings=true;return;}
+    if(paused || !foreground){leave_drive(paused && foreground);reload_bindings=true;return;}
     keyboard_layout=GetKeyboardLayout(thread);
     const auto now=GetTickCount64();
     refresh_keys(now);
@@ -571,8 +625,13 @@ static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
 }
 
 static void SCSAPIFUNC power_input_activity(scs_u8_t active,scs_context_t) {
+    // Deactivation may precede the SDK pause notification. Without that
+    // notification a normal disconnect must not restore a previous gear.
+    if(!active)remember_lever();
+    else if(!saved_lever.from_pause)saved_lever={};
     power_device_active=active!=0;delivered[0]=delivered[1]=-1;
-    delivered[2]=delivered[3]=0;hint_button=0;reset_controls();
+    delivered[2]=delivered[3]=0;hint_button=0;reset_controls(true);
+    if(active)prime_lever();
 }
 // Input is polled on the main thread, sometimes before telemetry frame_end.
 // An existing Viper H session can forward a real second press immediately.
@@ -620,8 +679,12 @@ static bool poll_hint(scs_input_event_t *event){
     return true;
 }
 static scs_result_t SCSAPIFUNC power_input_event(scs_input_event_t *event,scs_u32_t flags,scs_context_t) {
-    if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation)power_input_activity(1,nullptr);
-    else if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame){
+    if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation){
+        // The separate activity callback may already have reset the device
+        // and restored the lever before this first input poll.
+        if(!power_device_active || !h_mode || !t56 || !lever.engaged || lever.trying || current()!=Idle)
+            power_input_activity(1,nullptr);
+    }else if(flags&SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame){
         poll_clutch_press();
         if(poll_hint(event))return SCS_RESULT_ok;
     }
@@ -674,7 +737,7 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_input_init(scs_u32_t version,
     return result;
 }
 extern "C" __declspec(dllexport) SCSAPI_VOID scs_input_shutdown() {
-    hints_available=ignition_available=power_device_registered=false;power_input_activity(0,nullptr);
+    hints_available=ignition_available=power_device_registered=false;power_input_activity(0,nullptr);saved_lever={};
 }
 extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t version,const scs_telemetry_init_params_t *params) {
     if(!params || SCS_GET_MAJOR_VERSION(version)!=1)return SCS_RESULT_unsupported;

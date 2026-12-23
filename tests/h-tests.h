@@ -175,6 +175,145 @@ static void test_h_adapter(unsigned char *code,HBench &b){
 }
 
 
+// A paused simulation sends empty frames. The H handler may run before
+// the first telemetry sample, and the input device may reactivate first.
+static void test_pause_gear(HBench &b){
+    const auto pause=[](){activity(SCS_TELEMETRY_EVENT_paused,nullptr,nullptr);};
+    const auto start=[](){activity(SCS_TELEMETRY_EVENT_started,nullptr,nullptr);};
+    auto offer=[&](int native=0){
+        b.box[0xdc]=1;
+        return int32_t(h_decide(b.box,native,stock_auto)>>32);
+    };
+    auto frame=[&](int gear){
+        frame_start(0,nullptr,nullptr);
+        if(gear!=INT_MIN){
+            engine_gear=gear;speed_valid=true;speed=gear<0?-2.f:23.f;engine_rpm=1750;
+            brake_sample=true;brake=0;clutch_input=clutch_effective=0;
+            pedals.running=1;pedals.throttle=0;
+        }
+        frame_end(0,nullptr,nullptr);
+    };
+    auto drive=[&](int gear){
+        reset_controls();
+        b.poll();
+        lever.engaged=true;lever.gear=gear;
+        frame(gear);assert(offer()==gear);
+        frame(gear);assert(offer()==gear && h_applied && current()==Idle);
+    };
+    auto idle_inputs=[](unsigned flags){
+        scs_input_event_t out{};
+        while(power_input_event(&out,flags,nullptr)==SCS_RESULT_ok){
+            flags=0;
+            assert(out.input_index<2 && out.value_float.value==0);
+        }
+        assert(current()==Idle && !clutch_target && !start_target && !brake_actor && !cruise.hint);
+    };
+    for(int gear:{1,2,3,4,5,6,-1}){
+        drive(gear);
+        pause();
+        frame(INT_MIN);frame(INT_MIN);
+        assert(!h_owner && !h_until && !h_trying && !offer());
+        idle_inputs(0);
+        start();
+        assert(offer()==gear); // first native poll precedes frame_end
+        frame(gear);assert(offer()==gear && !lever.trying);
+        idle_inputs(0);
+    }
+    drive(5);
+    pressed_keys[VK_LSHIFT]=true;frame(5);assert(lever.tap);
+    power_input_activity(0,nullptr);
+    pause();frame(INT_MIN);start();
+    assert(!offer());
+    idle_inputs(SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame|SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation);
+    assert(offer()==5);
+    apply_bindings({});frame(0);assert(offer()==5);
+    apply_bindings(profile_bindings("mix dforward `keyboard.w?0`\nmix dbackward `keyboard.s?0`\n"+std::string(gear_profile)));
+    frame(5);
+    pressed_keys[VK_LSHIFT]=false;frame(5);
+    assert(offer()==5 && !lever.tap && !lever.trying);
+    pause();power_input_activity(0,nullptr);power_input_activity(1,nullptr);
+    frame(INT_MIN);assert(!offer());start();assert(offer()==5);
+    frame(5);assert(offer()==5);
+    // The first input poll after a device notification can follow telemetry.
+    idle_inputs(SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame|SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation);
+    assert(offer()==5);
+    pause();start();frame(INT_MIN);assert(offer()==5);
+    frame(5);assert(offer()==5);
+    puts("PASS: confirmed H gears survive pause, empty frames, both activation orders and a delayed profile read");
+
+    drive(3);power_input_activity(0,nullptr);power_input_activity(1,nullptr);
+    pause();start();assert(!offer()); // an earlier disconnect is not a pause
+    drive(3);pause();saved_lever.until=0;start();assert(offer()==3); // long pause is fine
+    saved_lever.until=0;frame(0);assert(!offer()); // stale after resume
+    drive(3);pause();vehicle("other");start();assert(!offer());
+    vehicle();drive(4);pause();vehicle();start();assert(!offer());
+    drive(4);pause();b.box[0x10]^=8;b.poll();start();assert(!offer());b.box[0x10]^=8;
+    drive(3);pause();b.poll(2);start();assert(offer(2)==2 && !offer());
+    drive(3);pause();focused=false;frame(INT_MIN);focused=true;start();assert(!offer());
+    drive(3);pause();start();frame(2);assert(!offer());
+    drive(3);pause();start();frame(3);offer();
+    pressed_keys['N']=true;frame(3);pressed_keys['N']=false;assert(!offer());
+    pause();start();assert(!offer());
+    drive(3);lever.trying=true;lever.gear=4;pause();start();assert(!offer());
+    drive(3);pressed_keys[VK_LMENU]=true;frame(3);assert(current()==Clutch);
+    pause();idle_inputs(0);start();frame(0);idle_inputs(0);
+    assert(!offer());pressed_keys[VK_LMENU]=false;
+    reset_controls();b.prepare();
+    puts("PASS: pause does not replay a pedal, an unconfirmed shift or a gear on a different box");
+}
+
+static void test_h_cruise_report(HBench &b){
+    wchar_t folder[MAX_PATH],name[MAX_PATH];
+    assert(GetTempPathW(MAX_PATH,folder) && GetTempFileNameW(folder,L"rts",0,name));
+    assert(clutch_report.open(name,"stand"));
+    auto now=GetTickCount64();
+    auto tick=[&](int t,bool pressed,int actual,float target,int effective,float braking=0){
+        frame_start(0,nullptr,nullptr);
+        pressed_keys[VK_LMENU]=pressed;
+        engine_gear=actual;engine_rpm=1570;speed_valid=brake_sample=true;
+        speed=23;pedals.running=1;pedals.throttle=0;pedals.effective=target>0?30:0;
+        brake=0;pedals.brake=0;clutch_input=clutch_effective=effective;
+        scs_value_t raw{};raw.type=SCS_VALUE_TYPE_float;raw.value_float.value=target;
+        sample("",0,target<0?nullptr:&raw,(void*)12);
+        raw.value_float.value=braking;sample("",0,&raw,(void*)13);
+        raw.type=SCS_VALUE_TYPE_bool;raw.value_bool.value=false;sample("",0,&raw,(void*)14);
+        raw.type=SCS_VALUE_TYPE_u32;raw.value_u32.value=0;sample("",0,&raw,(void*)15);
+        b.poll();update_outputs(now+t);
+        assert(!cruise.active && !cruise.hint && (current()==Clutch || current()==Idle));
+        scs_input_event_t out{};
+        while(power_input_event(&out,0,nullptr)==SCS_RESULT_ok)
+            assert(out.input_index==1 || (!out.input_index && out.value_float.value==0));
+    };
+    reset_controls();
+    tick(0,false,5,25,0);
+    tick(16,true,5,25,0);
+    tick(32,true,5,0,85);
+    tick(48,false,5,0,100);
+    tick(64,false,5,25,0);
+    tick(80,true,5,25,0);
+    tick(96,true,0,25,0);
+    tick(112,true,0,0,0,.25f);
+    tick(128,false,5,25,0);
+    reset_controls();
+    tick(144,false,5,-1,0);
+    tick(160,true,5,0,100);
+    tick(176,false,5,0,0);
+    tick(192,false,5,25,0);
+    tick(208,true,5,0,100); // SDK may already have seen the pedal on 'down'
+    tick(224,false,5,0,0);
+    clutch_report.close();
+    auto report=read_input_file(name);
+    assert(DeleteFileW(name));
+    assert(report.find("cc_prev_kmh cc_kmh effective_brake_pct motor_brake retarder")!=std::string::npos);
+    assert(report.find("16 cc-off H")!=std::string::npos && report.find("48 cc-on H")!=std::string::npos);
+    assert(report.find("16 neutral H")!=std::string::npos);
+    assert(report.find("90.0 0.0 25 0 0\n")!=std::string::npos);
+    assert(report.find("-1.0 0.0 0 0 0\n")!=std::string::npos);
+    assert(report.find("90.0 0.0 0 0 0\n",report.rfind("0 down H"))!=std::string::npos);
+    reset_controls();
+    puts("PASS: H report distinguishes CC loss, reactivation, transient neutral, braking and missing data");
+}
+
 // R is an example of a profile using short press for electricity and
 // long press for the starter. Never infer this key for unknown profiles.
 static void test_in_gear_start(HBench &bench){
