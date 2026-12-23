@@ -2,6 +2,24 @@
 #include "binding_worker.h"
 static roadtrip::BindingSource binding_source;
 static roadtrip::BindingWorker binding_worker;
+static roadtrip::GearBindings gears;
+static HKL keyboard_layout;
+static roadtrip::BindingLoad profile_bindings(const std::string &text){
+    roadtrip::BindingLoad result;
+    result.binding=roadtrip::parse_keyboard_binding(text);
+    result.brake_binding=roadtrip::parse_keyboard_binding(text,"dbackward");
+    result.start_binding=roadtrip::parse_start_binding(text);
+    auto &g=result.gears;
+    g.up=roadtrip::parse_keyboard_binding(text,"gearup");
+    g.down=roadtrip::parse_keyboard_binding(text,"geardown");
+    g.neutral=roadtrip::parse_keyboard_binding(text,"gear0");
+    g.higher=roadtrip::parse_keyboard_binding(text,"gearuphint");
+    g.lower=roadtrip::parse_keyboard_binding(text,"geardownhint");
+    g.mode=roadtrip::parse_keyboard_binding(text,"transemi");
+    g.program=roadtrip::parse_keyboard_binding(text,"tranpwrmode");
+    result.file_read=!text.empty();
+    return result;
+}
 static bool reload_bindings=true;
 static ULONGLONG last_binding_check=0;
 static std::string read_input_file(const std::wstring &path) {
@@ -43,7 +61,7 @@ static void init_input_paths(const wchar_t *ini) {
         }
         LocalFree(argv);
     }
-    keyboard_binding={};brake_binding={};start_binding={};reload_bindings=true;last_binding_check=0;
+    keyboard_binding={};brake_binding={};start_binding={};gears={};reload_bindings=true;last_binding_check=0;
 }
 // Worker thread: file I/O and parsing only.
 // Results are consumed by the game thread.
@@ -58,30 +76,21 @@ static roadtrip::BindingLoad load_keyboard_binding(roadtrip::BindingSource &sour
         if(!profile.id.empty())path=source.game_home+(profile.steam?L"\\steam_profiles\\":L"\\profiles\\")+
             std::wstring(profile.id.begin(),profile.id.end())+L"\\controls.sii";
     }
-    auto text=read_input_file(path);
-    roadtrip::BindingLoad result;
-    result.binding=roadtrip::parse_keyboard_binding(text);
-    result.brake_binding=roadtrip::parse_keyboard_binding(text,"dbackward");
-    result.start_binding=roadtrip::parse_start_binding(text);
-    result.file_read=!text.empty();
-    return result;
+    return profile_bindings(read_input_file(path));
 }
 static bool keyboard_action_held(const roadtrip::KeyboardBinding &binding) {
     if(!foreground || !binding.valid)return false;
-    DWORD pid=0;DWORD thread=GetWindowThreadProcessId(GetForegroundWindow(),&pid);
-    if(pid!=GetCurrentProcessId())return false;
-    HKL layout=GetKeyboardLayout(thread);
     for(unsigned scan:binding.scans) {
-        UINT key=MapVirtualKeyExW(scan,MAPVK_VSC_TO_VK_EX,layout);
+        UINT key=MapVirtualKeyExW(scan,MAPVK_VSC_TO_VK_EX,keyboard_layout);
         if(key && (GetAsyncKeyState(key)&0x8000))return true;
     }
     return false;
 }
 static bool down(unsigned vk){return vk && vk<255 && (GetAsyncKeyState(vk)&0x8000);}
 static bool matches(const roadtrip::KeyboardBinding &binding,unsigned vk) {
-    auto layout=GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(),nullptr));
+    if(!binding.valid || !vk)return false;
     for(auto scan:binding.scans)
-        if(MapVirtualKeyExW(scan,MAPVK_VSC_TO_VK_EX,layout)==vk)return true;
+        if(MapVirtualKeyExW(scan,MAPVK_VSC_TO_VK_EX,keyboard_layout)==vk)return true;
     return false;
 }
 static std::string label(unsigned vk) {

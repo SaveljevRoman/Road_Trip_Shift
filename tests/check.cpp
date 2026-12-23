@@ -29,7 +29,7 @@ struct TestHud : NativeHud {
 #undef GetWindowThreadProcessId
 #include <cassert>
 #include "signature-tests.h"
-#include "h-tests.h"
+
 
 static float stock_value(void *ptr){return *static_cast<float*>(ptr);}
 // Drive the actual keyboard, telemetry, owner and wheel-reader paths together.
@@ -81,6 +81,52 @@ static void test_brake_input(unsigned char *code,uintptr_t player){
     }
     reset_controls();brake_hook_ready=false;brake_tenths=default_brake;
 }
+
+// Extract the physical keys used by the virtual lever without simulating
+// the game's short/long button timing.
+static const char gear_profile[]=
+    "mix gearup `short_press(keyboard.lshift?0) || keyboard.rshift?0 | semantical.gearup?0`\n"
+    "mix geardown `short_press(keyboard.lctrl?0) || keyboard.rctrl?0 | semantical.geardown?0`\n"
+    "mix gear0 `keyboard.n?0 | semantical.gear0?0`\n";
+static void test_lever_bindings(){
+    using roadtrip::parse_keyboard_binding;
+    const auto up=parse_keyboard_binding(gear_profile,"gearup");
+    const auto lower=parse_keyboard_binding(gear_profile,"geardown");
+    const auto n=parse_keyboard_binding(gear_profile,"gear0");
+    assert(up.valid && up.scans==std::vector<unsigned>({0x2a,0x36}));
+    assert(lower.valid && lower.scans==std::vector<unsigned>({0x1d,0xe01d}));
+    assert(n.valid && n.scans==std::vector<unsigned>({0x31}));
+    for(auto line:{"unbound","semantical.gearup?0","keyboard.u?0 | semantical.geardown?0",
+                   "long_press(keyboard.u?0)","modifier(ctrl_only, keyboard.u?0)",
+                   "keyboard.u?0 ||| keyboard.j?0","short_press(keyboard.u?0) | unknown",
+                   "short_press(keyboard.u?0, 1000)","keyboard.u?0 || "})
+        assert(!parse_keyboard_binding(std::string("mix gearup `")+line+"`","gearup").valid);
+    assert(!parse_keyboard_binding(std::string(gear_profile)+gear_profile,"gear0").valid);
+    assert(!parse_keyboard_binding("mix dforward `short_press(keyboard.w?0)`").valid);
+    assert(!parse_keyboard_binding("mix dbackward `keyboard.s?0 || keyboard.j?0`","dbackward").valid);
+    puts("PASS: profile lever keys, physical alternatives, unsupported and missing mixes fail closed");
+}
+
+static void test_remapped_lever(){
+    keyboard_layout=GetKeyboardLayout(0);
+    const std::string inputs="mix dforward `keyboard.w?0`\nmix dbackward `keyboard.s?0`\n";
+    apply_bindings(profile_bindings(inputs+gear_profile));
+    assert(lever_key(VK_LSHIFT) && lever_key(VK_RSHIFT) && lever_key(VK_LCONTROL) && lever_key('N'));
+    lever.tap=1;lever.ready=true;
+    apply_bindings(profile_bindings(inputs+
+        "mix gearup `keyboard.u?0 | semantical.gearup?0`\n"
+        "mix geardown `keyboard.j?0 | semantical.geardown?0`\n"
+        "mix gear0 `keyboard.m?0 | semantical.gear0?0`\n"));
+    assert(!lever.tap && !lever.ready);
+    assert(!lever_key(VK_LSHIFT) && !lever_key(VK_LCONTROL) && !lever_key('N'));
+    assert(lever_key('U') && lever_key('J') && lever_key('M'));
+    assert(!lever_key(VK_LMENU));
+    apply_bindings(profile_bindings(inputs));
+    assert(!lever_key(VK_LSHIFT) && !lever_key('N') && !lever_key('U'));
+    apply_bindings(profile_bindings(inputs+gear_profile));
+    puts("PASS: live remap U/J/M, no old or guessed lever keys, clear pending tap");
+}
+#include "h-tests.h"
 
 static void test_cruise() {
     // Synthesise a stock CMP followed by SETE. Never run the game image.
@@ -391,7 +437,7 @@ int wmain(int argc,wchar_t **argv) {
     api.register_device=verify_device;
     assert(scs_input_init(SCS_INPUT_VERSION_1_00,&api)==SCS_RESULT_ok);
     assert(ignition_available);
-    test_signature_resolution();test_cruise();
+    test_signature_resolution();test_lever_bindings();test_remapped_lever();test_cruise();
     scs_input_shutdown();
     assert(argc==1 || argc==2);
     if(argc==2) {
@@ -475,6 +521,20 @@ int wmain(int argc,wchar_t **argv) {
         speed_valid=true;speed=0;
         frame_end(0,nullptr,nullptr);
     };
+    assert(WritePrivateProfileStringW(L"shortcuts",L"menu_vk",L"118",name)); // F7
+    assert(WritePrivateProfileStringW(L"shortcuts",L"toggle_vk",L"0",name));
+    assert(WritePrivateProfileStringW(L"shortcuts",L"reload_vk",L"0",name));
+    load_settings();
+    assert(conflict(VK_F7) && !conflict(VK_F8) && !conflict(VK_F10) && !conflict(VK_F11));
+    parked_frame(false,false);parked_frame(true,true);
+    assert(menu==Menu::Closed);
+    pressed_keys[VK_F7]=true;parked_frame(true,false);assert(menu==Menu::Home);
+    pressed_keys[VK_F7]=false;parked_frame(true,false);
+    pressed_keys[VK_F7]=true;parked_frame(true,false);assert(menu==Menu::Closed);
+    pressed_keys[VK_F7]=false;parked_frame(false,false);
+    assert(WritePrivateProfileStringW(L"shortcuts",nullptr,nullptr,name));
+    load_settings();
+    puts("PASS: configurable menu shortcut, same key closes and disabled bindings are free");
     assert(WritePrivateProfileStringW(L"input",L"launch_ms",L"1500",ini.c_str()));
     load_settings(); // The old release timer must not set the idle target.
     assert(drop_rpm==80);

@@ -8,7 +8,7 @@
 namespace roadtrip {
 struct KeyboardBinding {
     std::vector<unsigned> scans;
-    bool valid=false;
+    bool valid=false,semantic=false;
 };
 inline unsigned keyboard_scan(const std::string &name) {
     // Physical SCS keyboard names, translated through the active Windows layout.
@@ -25,7 +25,7 @@ inline unsigned keyboard_scan(const std::string &name) {
         if(n==12)return 0x58;
     }
     struct Named {const char *name;unsigned scan;};
-    static const Named named[]={{"space",0x39},{"tab",0x0f},{"backspace",0x0e},{"esc",1},
+    static const Named named[]={{"caps",0x3a},{"space",0x39},{"tab",0x0f},{"backspace",0x0e},{"esc",1},
         {"lshift",0x2a},{"rshift",0x36},{"lctrl",0x1d},{"rctrl",0xe01d},{"lalt",0x38},{"ralt",0xe038},
         {"uarrow",0xe048},{"darrow",0xe050},{"larrow",0xe04b},{"rarrow",0xe04d},
         {"home",0xe047},{"end",0xe04f},{"pgup",0xe049},{"pgdn",0xe051},{"ins",0xe052},{"del",0xe053},
@@ -36,17 +36,20 @@ inline unsigned keyboard_scan(const std::string &name) {
     // cannot reliably distinguish both physical Enter keys or NumLock modes.
     return 0;
 }
+inline std::string mix_expression(const std::string &text,const std::string &name){
+    const auto prefix="mix "+name+" ";
+    const auto at=text.find(prefix);
+    if(at==std::string::npos || text.find(prefix,at+1)!=std::string::npos)return {};
+    auto begin=text.find_first_not_of(" \t",at+prefix.size());
+    if(begin==std::string::npos || text[begin]!='`')return {};
+    const auto end=text.find_first_of("`\r\n",++begin);
+    if(end==std::string::npos || text[end]!='`')return {};
+    return text.substr(begin,end-begin);
+}
 // Only assist a verified split ignition binding. Other layouts keep their
 // native behavior. Never guess a default starter key or write controls.sii.
 inline KeyboardBinding parse_start_binding(const std::string &text){
-    auto mix=[&](const std::string &name)->std::string{
-        const auto prefix="mix "+name+" `";
-        const auto at=text.find(prefix);
-        if(at==std::string::npos || text.find(prefix,at+1)!=std::string::npos)return {};
-        const auto begin=at+prefix.size(),end=text.find_first_of("`\r\n",begin);
-        if(end==std::string::npos || text[end]!='`')return {};
-        return text.substr(begin,end-begin);
-    };
+    auto mix=[&](const char *name){return mix_expression(text,name);};
     const auto engine=mix("engine");
     const std::string prefix="long_press(keyboard.";
     auto tail=engine.find('?');
@@ -59,43 +62,44 @@ inline KeyboardBinding parse_start_binding(const std::string &text){
        mix("ignitionstrt")!="semantical.ignitionstrt?0")return {};
     return {{scan},true};
 }
-inline KeyboardBinding parse_keyboard_binding(const std::string &text,const char *action="dforward") {
-    const auto prefix=std::string("mix ")+action+" ";
-    KeyboardBinding result;size_t cursor=0;bool found=false;
-    while(cursor<text.size()) {
-        size_t end=text.find('\n',cursor);if(end==std::string::npos)end=text.size();
-        std::string line=text.substr(cursor,end-cursor);cursor=end+1;
-        auto pos=line.find(prefix);if(pos==std::string::npos)continue;
-        if(found)return {};
-        found=true;
-        auto begin=line.find('`',pos),finish=begin==std::string::npos?begin:line.find('`',begin+1);
-        if(begin==std::string::npos || finish==std::string::npos)return {};
-        std::string expr=line.substr(begin+1,finish-begin-1);size_t part=0;
-        auto last_char=expr.find_last_not_of(" \t\r");
-        if(last_char==std::string::npos || expr[last_char]=='|')return {};
-        while(part<expr.size()) {
-            auto last=expr.find('|',part);if(last==std::string::npos)last=expr.size();
-            std::string token=expr.substr(part,last-part);part=last+1;
-            auto first=token.find_first_not_of(" \t\r"),tail=token.find_last_not_of(" \t\r");
-            if(first==std::string::npos)return {};
-            token=token.substr(first,tail-first+1);
-            if(token=="unbound")continue;
-            if(token.size()>2 && token.compare(token.size()-2,2,"?0")==0)token.resize(token.size()-2);
-            if(token.compare(0,9,"keyboard.")==0) {
-                auto scan=keyboard_scan(token.substr(9));if(!scan || result.scans.size()>=8)return {};
-                result.scans.push_back(scan);
-            } else {
-                // Ignore only simple OR'ed controller buttons. Reject arbitrary
-                // mixes/functions/modifiers instead of guessing their meaning.
-                auto dot=token.find('.');
-                if(dot==std::string::npos || token.compare(0,3,"joy") || token.compare(dot,2,".b"))return {};
-                for(size_t i=3;i<dot;++i)if(!std::isdigit((unsigned char)token[i]))return {};
-                if(dot+2==token.size())return {};
-                for(size_t i=dot+2;i<token.size();++i)if(!std::isdigit((unsigned char)token[i]))return {};
-            }
+inline KeyboardBinding parse_keyboard_binding(const std::string &text,const std::string &action="dforward") {
+    const std::string expr=mix_expression(text,action);
+    const bool gear=action=="gearup" || action=="geardown" || action=="gear0";
+    const bool button=gear || action=="gearuphint" || action=="geardownhint" ||
+                      action=="transemi" || action=="tranpwrmode";
+    auto end=expr.find_last_not_of(" \t\r");
+    if(end==std::string::npos || expr[end]=='|')return {};
+    KeyboardBinding result;
+    for(size_t part=0;part<expr.size();){
+        auto last=expr.find('|',part);
+        if(last==std::string::npos)last=expr.size();
+        std::string token=expr.substr(part,last-part);part=last+1;
+        if(button && part<expr.size() && expr[part]=='|')++part;
+        auto first=token.find_first_not_of(" \t\r"),tail=token.find_last_not_of(" \t\r");
+        if(first==std::string::npos)return {};
+        token=token.substr(first,tail-first+1);
+        if(token=="unbound")continue;
+        if(button && token=="semantical."+action+"?0"){result.semantic=true;continue;}
+        // Only the physical key is used. HLever owns its own tap/release rules.
+        if(button && token.back()==')'){
+            const std::string prefix=action=="transemi"?"long_press(":"short_press(";
+            if(token.compare(0,prefix.size(),prefix))return {};
+            token=token.substr(prefix.size(),token.size()-prefix.size()-1);
+        }
+        if(token.size()>2 && token.compare(token.size()-2,2,"?0")==0)token.resize(token.size()-2);
+        if(token.compare(0,9,"keyboard.")==0) {
+            auto scan=keyboard_scan(token.substr(9));if(!scan || result.scans.size()>=8)return {};
+            result.scans.push_back(scan);
+        } else {
+            // Ignore only simple OR'ed controller buttons. Reject modifiers.
+            auto dot=token.find('.');
+            if(dot==std::string::npos || token.compare(0,3,"joy") || token.compare(dot,2,".b"))return {};
+            for(size_t i=3;i<dot;++i)if(!std::isdigit((unsigned char)token[i]))return {};
+            if(dot+2==token.size())return {};
+            for(size_t i=dot+2;i<token.size();++i)if(!std::isdigit((unsigned char)token[i]))return {};
         }
     }
-    result.valid=found && !result.scans.empty();return result;
+    result.valid=!result.scans.empty();return result;
 }
 struct ProfileControls {std::string id;bool steam=false;};
 inline ProfileControls last_profile_controls(const std::string &log) {

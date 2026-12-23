@@ -68,6 +68,30 @@ static int clutch_input=-1,clutch_effective=-1;
 static roadtrip::Controls controls;
 static float speed,brake,selected;
 static bool speed_valid,brake_sample,selected_valid;
+struct Shortcuts {
+    unsigned modifier=VK_CONTROL,edit=VK_F8,toggle=VK_F10,reload=VK_F11;
+    bool reserved(unsigned key)const{
+        return key && (key==edit || key==toggle || key==reload || key==modifier ||
+            (modifier==VK_CONTROL && (key==VK_LCONTROL || key==VK_RCONTROL)) ||
+            (modifier==VK_SHIFT && (key==VK_LSHIFT || key==VK_RSHIFT)) ||
+            (modifier==VK_MENU && (key==VK_LMENU || key==VK_RMENU)));
+    }
+    void load(){
+        *this={};
+        auto read=[](const wchar_t *field,unsigned fallback){
+            unsigned key=GetPrivateProfileIntW(L"shortcuts",field,fallback,ini.c_str());
+            return key>=8 && key<=254 && key!=VK_LWIN && key!=VK_RWIN?key:0;
+        };
+        modifier=read(L"modifier_vk",modifier);
+        edit=read(L"menu_vk",edit);
+        toggle=read(L"toggle_vk",toggle);
+        reload=read(L"reload_vk",reload);
+        if(!modifier || edit==modifier)edit=0;
+        if(!modifier || toggle==modifier || toggle==edit)toggle=0;
+        if(!modifier || reload==modifier || reload==edit || reload==toggle)reload=0;
+    }
+};
+static Shortcuts shortcuts;
 static roadtrip::Shortcut edit_key,toggle_key,reload_key;
 
 static void hide() {
@@ -147,6 +171,11 @@ static bool save_launch(int value){
     drop_rpm=value;return true;
 }
 static void load_settings() {
+    const auto old=shortcuts;
+    shortcuts.load();
+    if(old.edit!=shortcuts.edit || old.modifier!=shortcuts.modifier)edit_key={};
+    if(old.toggle!=shortcuts.toggle || old.modifier!=shortcuts.modifier)toggle_key={};
+    if(old.reload!=shortcuts.reload || old.modifier!=shortcuts.modifier)reload_key={};
     const int drop=GetPrivateProfileIntW(L"input",L"idle_drop_rpm",0,ini.c_str());
     drop_rpm=valid_launch(drop)?drop:roadtrip::default_drop_rpm;
     brake_tenths=read_brake(default_brake);
@@ -168,13 +197,14 @@ static bool save_key(unsigned key,Menu action=Menu::Kickdown) {
     return true;
 }
 static bool lever_key(unsigned key){
-    return key==VK_LSHIFT || key==VK_RSHIFT || key=='N';
+    return matches(gears.up,key) || matches(gears.down,key) || matches(gears.neutral,key);
 }
 static const char *conflict(unsigned key) {
     if(!key)return nullptr;
+    if(shortcuts.reserved(key))return "Служебная клавиша";
     switch(key){
-        case VK_ESCAPE: case VK_DELETE: case VK_F8: case VK_F10: case VK_F11:
-        case VK_LWIN: case VK_RWIN: case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+        case VK_ESCAPE: case VK_DELETE:
+        case VK_LWIN: case VK_RWIN: case VK_CONTROL:
         case VK_SHIFT: case VK_MENU: return "Служебная клавиша";
     }
     if(key<8 || key>254)return "Недоступная клавиша";
@@ -269,18 +299,23 @@ static const char *capture() {
     menu=Menu::Closed;
     return "Сохранено";
 }
+static void apply_bindings(roadtrip::BindingLoad next){
+    if(next.binding.scans!=keyboard_binding.scans || next.brake_binding.scans!=brake_binding.scans ||
+       next.gears.up.scans!=gears.up.scans || next.gears.down.scans!=gears.down.scans ||
+       next.gears.neutral.scans!=gears.neutral.scans)
+        reset_controls();
+    keyboard_binding=std::move(next.binding);
+    brake_binding=std::move(next.brake_binding);
+    gears=std::move(next.gears);
+    if(start_binding.scans!=next.start_binding.scans){controls.ignition={};start_target=0;}
+    start_binding=std::move(next.start_binding);
+}
 static void refresh_keys(ULONGLONG now) {
     if(reload_bindings || now-last_binding_check>=1000){
         reload_bindings=false;last_binding_check=now;binding_worker.request();
     }
     roadtrip::BindingLoad next;
-    if(!binding_worker.take(next))return;
-    if(next.binding.scans!=keyboard_binding.scans || next.brake_binding.scans!=brake_binding.scans)
-        reset_controls();
-    keyboard_binding=std::move(next.binding);
-    brake_binding=std::move(next.brake_binding);
-    if(start_binding.scans!=next.start_binding.scans){controls.ignition={};start_target=0;}
-    start_binding=std::move(next.start_binding);
+    if(binding_worker.take(next))apply_bindings(std::move(next));
 }
 
 static void SCSAPIFUNC configuration(scs_event_t,const void *info,scs_context_t) {
@@ -380,10 +415,10 @@ static void update_outputs(ULONGLONG now) {
     const bool clutch=controls.clutch(eligible,clutch_down,eligible);
     if(!eligible)release_h();
     else {
-        const bool up=down(VK_LSHIFT)||down(VK_RSHIFT);
-        const bool lower=down(VK_LCONTROL)||down(VK_RCONTROL);
-        const bool neutral=down('N');
-        const bool shortcut=down(VK_F8) || down(VK_F10) || down(VK_F11);
+        const bool up=keyboard_action_held(gears.up);
+        const bool lower=keyboard_action_held(gears.down);
+        const bool neutral=keyboard_action_held(gears.neutral);
+        const bool shortcut=down(shortcuts.edit) || down(shortcuts.toggle) || down(shortcuts.reload);
         lever.update(now,clutch,up,lower,neutral,speed_valid && std::fabs(speed)<.01f,
                      engine_gear,shortcut || !controls.clutch_armed);
         if(lever.engaged){
@@ -437,32 +472,33 @@ static void update_outputs(ULONGLONG now) {
     if(clutch_report.writer.take(ok) && !ok)log("Road Trip Shift: cannot write clutch-check.txt");
 }
 static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
-    DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+    DWORD pid=0;const DWORD thread=GetWindowThreadProcessId(GetForegroundWindow(),&pid);
     foreground=pid==GetCurrentProcessId();
     // Compare the final SDK state for this frame, never infer it from key timing.
     const bool switched=last_shifter!=Shifter::Unknown && shifter!=Shifter::Unknown && last_shifter!=shifter;
     last_shifter=shifter;
     if(paused || !foreground){leave_drive();reload_bindings=true;return;}
+    keyboard_layout=GetKeyboardLayout(thread);
     const auto now=GetTickCount64();
     refresh_keys(now);
     if(hide_at && now>=hide_at)hide();
     const bool parked=speed_valid && std::fabs(speed)<0.01f;
-    const bool ctrl=down(VK_CONTROL);
-    // Poll F8 while editing too, so release re-arms it before the next press.
-    const bool toggle_menu=edit_key.press(ctrl,down(VK_F8));
+    const bool modifier=down(shortcuts.modifier);
+    // Keep polling the menu key while editing so another press closes it.
+    const bool toggle_menu=edit_key.press(modifier,down(shortcuts.edit));
     if(menu!=Menu::Closed){
         if(toggle_menu || !parked || shown!=hud.manager())leave_drive();
         else if(auto hint=capture())show_settings(hint);
         return;
     }
-    if(toggle_key.press(ctrl,down(VK_F10))){
+    if(toggle_key.press(modifier,down(shortcuts.toggle))){
         enabled=!enabled;reset_controls();show(enabled?"Road Trip Shift ON":"Road Trip Shift OFF");
     }
-    if(reload_key.press(ctrl,down(VK_F11))){load_settings();reload_bindings=true;show_settings("INI");}
+    if(reload_key.press(modifier,down(shortcuts.reload))){load_settings();reload_bindings=true;show_settings("INI");}
     if(toggle_menu){
         if(parked){
             reset_controls();menu=Menu::Home;waiting=true;
-            show_settings("Ctrl+F8 / Esc");return;
+            show_settings("Esc");return;
         }
         show_settings("Изменить на стоянке");
     }

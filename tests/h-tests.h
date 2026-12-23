@@ -73,7 +73,20 @@ static void test_h_adapter(unsigned char *code,HBench &b){
         pressed_keys['N']=n;update_outputs(now);
     };
     speed_valid=true;speed=0;engine_gear=0;engine_rpm=867;
+    // Exercise the real adapter with remapped keys, then restore the profile.
+    const std::string drive="mix dforward `keyboard.w?0`\nmix dbackward `keyboard.s?0`\n";
+    apply_bindings(profile_bindings(drive+"mix gearup `keyboard.u?0`\nmix geardown `keyboard.j?0`\nmix gear0 `keyboard.m?0`\n"));
+    b.poll();keys(false,false,false);
+    keys(true,true,false);assert(tick()==0);
+    keys(true,false,false);
+    auto tap=[&](unsigned key,int gear){
+        pressed_keys[key]=true;update_outputs(now);assert(tick()==gear*256);
+        engine_gear=gear;pressed_keys[key]=false;update_outputs(now);
+    };
+    tap('U',1);tap('U',2);tap('J',1);tap('M',0);
     keys(false,false,false);
+    apply_bindings(profile_bindings(drive+gear_profile));
+    b.poll();keys(false,false,false);
     keys(false,true,false);assert(tick()==1);
     wchar_t logdir[MAX_PATH],report[MAX_PATH];
     assert(GetTempPathW(MAX_PATH,logdir) && GetTempFileNameW(logdir,L"rts",0,report));
