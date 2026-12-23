@@ -96,8 +96,11 @@ static void test_load(){
     };
     auto hold=[&](CruiseSample s){
         policy={};
-        for(int i=0;i<60;++i){assert(tick(s));assert(!policy.hint);}
-        assert(tick(s));return policy.hint;
+        for(int i=0;i<40;++i){assert(tick(s));assert(!policy.hint);}
+        now+=49;
+        assert(policy.update(now,s,car,true,true) && !policy.hint); // 1999 ms
+        assert(policy.update(++now,s,car,true,true));              // 2000 ms
+        return policy.hint;
     };
     assert(!hold(drive)); // no idle sample from this vehicle yet
     for(int i=0;i<=12;++i)car.observe_idle(50*i,800,true);
@@ -137,7 +140,7 @@ static void test_load(){
     drive.rpm=2650;drive.load=32;
     assert(hold(drive)==1);policy.sent(now);
     next.rpm=2263;next.load=40;
-    for(int i=0;i<=60;++i)assert(tick(next));
+    for(int i=0;i<=40;++i)assert(tick(next));
     assert(policy.hint==1);policy.sent(now);
     high=next;high.gear=0;high.open=100;
     assert(!tick(high));
@@ -170,7 +173,7 @@ static void test_load(){
     assert(tick(high) && !policy.hint);
     high.open=0;assert(tick(high) && policy.hint==-1);
     car.observe_idle(now,650,false);assert(car.idle==600);
-    puts("PASS: measured idle, three seconds, load reserve, ratio, 2x floor, refusal, rollback and vehicle isolation");
+    puts("PASS: measured idle, two seconds, load reserve, ratio, 2x floor, refusal, rollback and vehicle isolation");
 }
 
 // Synthetic vehicle/gearbox configuration, independent of model or brand.
@@ -204,9 +207,9 @@ static void test_hint_events(){
     auto prepare=[&](bool ready=true){
         reset_controls();
         const uint64_t now=GetTickCount64();
-        for(int i=0;i<=60;++i){
+        for(int i=0;i<=40;++i){
             cruise_frame(104.61f,104.61f,2);
-            update_outputs(now-3000+50*i);
+            update_outputs(now-2000+50*i);
         }
         assert(current()==Cruise && cruise.hint==int(ready));
     };
@@ -250,9 +253,9 @@ static void test_hint_events(){
     auto saved=brake_binding;
     brake_binding={};
     reset_controls();
-    for(int i=0;i<=60;++i){
+    for(int i=0;i<=40;++i){
         cruise_frame(104.61f,104.61f,2);
-        update_outputs(GetTickCount64()-3000+i*50);
+        update_outputs(GetTickCount64()-2000+i*50);
     }
     assert(!cruise.hint && current()==Cruise);
     brake_binding=saved;

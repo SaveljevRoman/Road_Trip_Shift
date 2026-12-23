@@ -118,7 +118,7 @@ struct CruiseLogic {
         }
         peak_speed=std::max(peak_speed,s.speed);
         lightest=std::min(lightest,s.load);
-        if(now-since>=3000)hint=1;
+        if(now-since>=2000)hint=1;
         return true;
     }
 };
