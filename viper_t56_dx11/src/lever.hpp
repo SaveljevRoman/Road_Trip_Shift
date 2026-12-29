@@ -8,17 +8,12 @@
 #include <limits>
 #include <span>
 #include <vector>
+#include "../road_trip_shift/visual.hpp"
 
 namespace t56 {
-constexpr int off = -99;
-constexpr bool usable(int gear) { return gear >= -1 && gear <= 6; }
-struct Drive {
-    int gear{off};
-    uint16_t rpm{};
-    bool h{};
-    int8_t intent{off};
-};
-static_assert(sizeof(Drive)==8);
+using rts_visual::off;
+using rts_visual::usable;
+using rts_visual::Drive;
 struct Pose {
     float x{}, z{};
     bool operator==(const Pose&) const = default;

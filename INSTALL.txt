@@ -1,0 +1,55 @@
+УСТАНОВКА
+
+1. Закройте ATS. В Steam откройте локальные файлы American Truck Simulator.
+2. Если у вас была отдельная анимация Viper, перенесите за пределы игры два
+   старых файла из bin/win_x64 — viper_t56.addon64 и plugins/viper_t56_reader.dll.
+3. Для чистой установки перетащите папку bin из архива в папку игры.
+   Объедините папки. При обновлении замените road_trip_shift.dll.
+   Архив не содержит INI, ваши привязки сохранятся.
+
+Если в bin/win_x64 уже есть dxgi.dll, не заменяйте её вслепую.
+Скопируйте только bin/win_x64/plugins/road_trip_shift.dll с сохранением пути.
+Так же можно установить одну DLL, если анимация не нужна.
+
+Анимация рычага работает в салоне Dodge Viper GTS 2002 на DirectX 11.
+Проверена с ReShade 6.9.1 Full Add-On x64 (dxgi.dll из архива). ReShade
+загружается для всей игры. Шейдеры и отдельные аддоны устанавливать не нужно.
+Без совместимого ReShade доступны все функции управления, кроме визуализации.
+Для виртуальной H-коробки нужен Viper с T56. Адаптация АКПП на круизе
+использует телеметрию автомобиля и работает без списка моделей.
+
+На стоянке нажмите Ctrl+F8. Пункт 1 назначает кикдаун, пункт 3 — сцепление.
+По умолчанию обе кнопки свободны. Выберите свободные клавиши.
+Ctrl+F10 переключает помощь в управлении, Ctrl+F11 перечитывает настройки.
+
+Для удаления при закрытой игре уберите road_trip_shift.dll из plugins.
+Убирайте dxgi.dll только если установили её из этого архива и она больше
+не нужна другим дополнениям. Не удаляйте чужие плагины и настройки.
+
+Экспериментальная сборка для ATS 1.62.3.2. После обновления игры
+совместимость может измениться. Проверено на стенде без запуска ATS.
+
+ENGLISH
+
+Close ATS and open its installation folder in Steam. If upgrading the split
+Viper add-on, move bin/win_x64/viper_t56.addon64 and
+bin/win_x64/plugins/viper_t56_reader.dll outside the game first.
+
+On a clean install, merge the included bin folder into the game folder.
+Replace road_trip_shift.dll when upgrading. Existing INI files are preserved.
+If you already have dxgi.dll or only want driving controls, copy just
+bin/win_x64/plugins/road_trip_shift.dll to the same path in the game.
+Do not overwrite another graphics tool.
+
+The animated 2002 Viper GTS lever needs DX11 and compatible ReShade with
+full add-on support. The bundled dxgi.dll is ReShade 6.9.1 Full Add-On x64
+and loads game-wide. No shader pack is required. The virtual H shifter is
+for the Viper T56. Automatic cruise shift assistance uses vehicle telemetry.
+While parked, press Ctrl+F8, then 1 for kickdown or 3 for the clutch.
+Both keys start unassigned. Remove the plugin with ATS closed. Remove
+dxgi.dll only if it came from this archive and no other add-on needs it.
+
+Experimental. Offline checks against ATS 1.62.3.2 and offscreen DX11 tests.
+This build has not been road-tested. Game updates may break compatibility.
+
+https://github.com/SaveljevRoman/Road_Trip_Shift/releases/latest

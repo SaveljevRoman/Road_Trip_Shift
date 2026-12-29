@@ -16,8 +16,9 @@
 #include "cruise.h"
 #include "clutch_report.h"
 #include "ats/keyboard_binding.h"
+#include "../viper_t56_dx11/road_trip_shift/visual.hpp"
 
-static constexpr auto VERSION="0.5.2 experimental";
+static constexpr auto VERSION="0.6.0 experimental";
 static HMODULE module_handle;
 static scs_log_t game_log;
 static void log(const char *fmt,...) {
@@ -62,6 +63,7 @@ static roadtrip::PedalSample pedals;
 static roadtrip::ClutchReport clutch_report;
 static roadtrip::LaunchReport launch_report;
 static char model_id[64]="?";
+static bool visual_viper;
 static int engine_gear=INT_MIN;
 static float engine_rpm=-1;
 static ULONGLONG check_until,check_next;
@@ -178,6 +180,7 @@ static void prime_lever(){
     h_gear=saved_lever.gear;h_until=saved_lever.until;h_owner=actor;
 }
 static void reset_controls(bool keep_lever=false) {
+    rts_visual::clear();
     if(!keep_lever)forget_lever();
     settled_gear=0;
     clutch_report.cancel();launch_report.cancel();release_h();
@@ -386,6 +389,7 @@ static void SCSAPIFUNC configuration(scs_event_t,const void *info,scs_context_t)
     // Save before clearing a repeated H configuration in the same frame.
     const bool controls_event=!strcmp(cfg->id,SCS_TELEMETRY_CONFIG_controls);
     if(!controls_event && strcmp(cfg->id,"truck") && strcmp(cfg->id,"car"))return;
+    rts_visual::reset();
     if(h_mode && t56)remember_lever();
     if(controls_event){
         shifter=Shifter::Unknown;shifter_label="?";h_mode=false;
@@ -409,6 +413,8 @@ static void SCSAPIFUNC configuration(scs_event_t,const void *info,scs_context_t)
         for(auto a=cfg->attributes;a && a->name;++a)
             if(!strcmp(a->name,"id") && a->value.type==SCS_VALUE_TYPE_string && a->value.value_string.value)
                 snprintf(model_id,sizeof model_id,"%.63s",a->value.value_string.value);
+        visual_viper=!strcmp(model_id,"vehicle.dodge.vipergts_02") || !strcmp(model_id,"dodge.vipergts_02");
+        engine_gear=INT_MIN;
     }
     // Opening the desktop can re-emit the unchanged H controls and truck.
     // The native box identity and player are checked again on every handoff.
@@ -434,6 +440,7 @@ static void SCSAPIFUNC activity(scs_event_t event,const void*,scs_context_t) {
         stop?"pause":"resume",saved_lever.gear,engine_gear==INT_MIN?-2:engine_gear,
         int(power_device_active.load()),int(menu_slot.box!=0));
     paused=stop;
+    if(stop)rts_visual::reset();
     leave_drive(true);reload_bindings=true;
     if(!paused)prime_lever();
 }
@@ -465,17 +472,21 @@ static void SCSAPIFUNC sample(scs_string_t,scs_u32_t,const scs_value_t *v,scs_co
         return;
     }
     if((intptr_t)context==4){
-        if(v && v->type==SCS_VALUE_TYPE_s32)engine_gear=v->value_s32.value;
+        engine_gear=(v && v->type==SCS_VALUE_TYPE_s32)?v->value_s32.value:INT_MIN;
         return;
     }
     if((intptr_t)context>=8 && (intptr_t)context<=10){
+        if((intptr_t)context==8)pedals.running=-1;
         if(v && v->type==SCS_VALUE_TYPE_bool){
             auto &flag=(intptr_t)context==8?pedals.running:(intptr_t)context==9?pedals.parking:pedals.electric;
             flag=v->value_bool.value!=0;
         }
         return;
     }
-    if(!v || v->type!=SCS_VALUE_TYPE_float || !std::isfinite(v->value_float.value))return;
+    if(!v || v->type!=SCS_VALUE_TYPE_float || !std::isfinite(v->value_float.value)){
+        if((intptr_t)context==5)engine_rpm=-1;
+        return;
+    }
     float value=v->value_float.value;
     switch((intptr_t)context){
         case 0:speed=value;speed_valid=true;break;
@@ -584,6 +595,7 @@ static void update_outputs(ULONGLONG now) {
         }
     }
     if(!eligible)controls.release={};
+    rts_visual::publish(now,eligible && lever.engaged,engine_gear,lever.gear);
     const int target=eligible?controls.release.update(now,clutch,gas || pedals.throttle>0,
         lever.gear,engine_gear,speed_valid?speed:NAN,
         pedals.running==0 && engine_rpm<600?0.f:engine_rpm,drop_rpm,
@@ -631,6 +643,7 @@ static void update_outputs(ULONGLONG now) {
     if(clutch_report.writer.take(ok) && !ok)log("Road Trip Shift: cannot write clutch-check.txt");
 }
 static void SCSAPIFUNC frame_end(scs_event_t,const void*,scs_context_t) {
+    rts_visual::frame(visual_viper && !paused,engine_gear,engine_rpm,pedals.running==1,h_mode);
     DWORD pid=0;const DWORD thread=GetWindowThreadProcessId(GetForegroundWindow(),&pid);
     foreground=pid==GetCurrentProcessId();
     // Compare the final SDK state for this frame, never infer it from key timing.
@@ -803,7 +816,8 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
     enabled=GetPrivateProfileIntW(L"plugin",L"enabled",1,ini.c_str())!=0;
     paused=true;last_shifter=shifter=Shifter::Unknown;selected_valid=false;shifter_label="?";check_until=0;
     drivetrain={};cruise_inputs={};
-    t56=h_mode=false;t56_actor=0;strcpy(model_id,"?");
+    t56=h_mode=visual_viper=false;t56_actor=0;strcpy(model_id,"?");
+    rts_visual::reset();
     load_settings();init_input_paths(ini.c_str());
     auto subscribe=[&](scs_event_t e,scs_telemetry_event_callback_t fn){
         return api->register_for_event(e,fn,nullptr)==SCS_RESULT_ok;
@@ -831,10 +845,14 @@ extern "C" __declspec(dllexport) SCSAPI_RESULT scs_telemetry_init(scs_u32_t vers
     if(!binding_worker.start(binding_source,load_keyboard_binding))log("Cannot read ATS keys");
     hud.initialize((uintptr_t)GetModuleHandleW(nullptr));
     patched=install_hooks();
+    if(rts_visual::start(module_handle))log("[T56] Integrated Viper DX11 animation registered");
+    else log("[T56] Animation unavailable. Check ReShade Full Add-On and remove old viper_t56.addon64");
     log("Road Trip Shift %s HUD=%d kickdown=%d brake=%d",VERSION,hud.ready,patched,brake_hook_ready);
     return SCS_RESULT_ok;
 }
 extern "C" __declspec(dllexport) SCSAPI_VOID scs_telemetry_shutdown() {
+    rts_visual::reset();
+    rts_visual::stop(module_handle);
     paused=true;leave_drive();clutch_report.close();launch_report.close();binding_worker.stop(2000);
     if(!restore())log("Road Trip Shift: hook restore failed");
     thunk_memory.reset();patched=brake_hook_ready=h_hook_ready=false;hud={};game_log=nullptr;
@@ -842,4 +860,8 @@ extern "C" __declspec(dllexport) SCSAPI_VOID scs_telemetry_shutdown() {
 BOOL WINAPI DllMain(HINSTANCE module,DWORD event,LPVOID) {
     if(event==DLL_PROCESS_ATTACH){module_handle=module;DisableThreadLibraryCalls(module);}
     return TRUE;
+}
+// Read-only diagnostic used by the offscreen integration test.
+extern "C" __declspec(dllexport) void T56ReadDriveV2(rts_visual::Drive* out) {
+    if(out)*out=rts_visual::snapshot();
 }

@@ -1,0 +1,23 @@
+#include <winver.h>
+1 VERSIONINFO
+FILEVERSION RTS_VERSION
+PRODUCTVERSION RTS_VERSION
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Road Trip Shift for American Truck Simulator"
+            VALUE "FileVersion", RTS_TEXT
+            VALUE "OriginalFilename", "road_trip_shift.dll"
+            VALUE "ProductName", "Road Trip Shift"
+            VALUE "ProductVersion", RTS_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

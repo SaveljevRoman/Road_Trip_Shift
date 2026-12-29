@@ -1,5 +1,5 @@
 # Read-only model compatibility check. No SCS files are exported.
-param([string]$Archive = (Join-Path $PSScriptRoot '..\..\dlc_rt_dodge.scs'), [switch]$VerifyDx11, [switch]$RealHost)
+param([Parameter(Mandatory)][string]$Archive,[string]$TestExe)
 $ErrorActionPreference='Stop'
 function Read-T56Chunk([long]$Offset,[int]$Count,[bool]$Compressed) {
     $inFile.BaseStream.Position=$Offset
@@ -56,10 +56,9 @@ $results=foreach($n in 5,11,18,19,34) {
     [pscustomobject]@{Piece=$n;Vertices=$nv;Indices=$ni;Stride=$stride;Bounds=($range -join ',');VB=$vb;IB=$ib}
 }
 $results | Format-Table -AutoSize | Out-String -Width 180 | Write-Host
-if ($VerifyDx11) {
+if ($TestExe) {
     # Feed the five input ranges directly to the local numeric test. No files are extracted.
-    $relative=if ($RealHost) {'..\build\host\check.exe'} else {'..\build\check.exe'}
-    $app=[Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath (Join-Path $PSScriptRoot $relative)).Path)
+    $app=[Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath $TestExe).Path)
     $app.WorkingDirectory=[IO.Path]::GetDirectoryName($app.FileName)
     $app.UseShellExecute=$false
     $app.CreateNoWindow=$true

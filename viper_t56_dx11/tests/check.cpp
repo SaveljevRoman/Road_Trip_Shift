@@ -102,16 +102,17 @@ static void dynamicsTest() {
     std::printf("H preview: 56 changes at 15/32/94/175 ms, rollback, timeout, auto, detent and idle peak %.3f mm passed\n",peak*1000);
 }
 
-// A small host verifies the compiled DLLs' public entry points.
+// A small host verifies the integrated DLL' public entry points.
 static scs_telemetry_event_callback_t events[10]{};
+static scs_context_t gearCtx{},rpmCtx{},powerCtx{};
 static scs_telemetry_channel_callback_t gearCallback{},rpmCallback{},powerCallback{};
 static scs_result_t addEvent(scs_event_t event,scs_telemetry_event_callback_t cb,scs_context_t) {
     check(event<10,"event index");events[event]=cb;return SCS_RESULT_ok;
 }
-static scs_result_t addChannel(scs_string_t name,scs_u32_t,scs_value_type_t,scs_u32_t,scs_telemetry_channel_callback_t cb,scs_context_t) {
-    if (!std::strcmp(name,SCS_TELEMETRY_TRUCK_CHANNEL_engine_gear)) gearCallback=cb;
-    if (!std::strcmp(name,SCS_TELEMETRY_TRUCK_CHANNEL_engine_rpm)) rpmCallback=cb;
-    if (!std::strcmp(name,SCS_TELEMETRY_TRUCK_CHANNEL_engine_enabled)) powerCallback=cb;
+static scs_result_t addChannel(scs_string_t name,scs_u32_t,scs_value_type_t,scs_u32_t,scs_telemetry_channel_callback_t cb,scs_context_t ctx) {
+    if (!std::strcmp(name,SCS_TELEMETRY_TRUCK_CHANNEL_engine_gear)) {gearCallback=cb;gearCtx=ctx;}
+    if (!std::strcmp(name,SCS_TELEMETRY_TRUCK_CHANNEL_engine_rpm)) {rpmCallback=cb;rpmCtx=ctx;}
+    if (!std::strcmp(name,SCS_TELEMETRY_TRUCK_CHANNEL_engine_enabled)) {powerCallback=cb;powerCtx=ctx;}
     return SCS_RESULT_ok;
 }
 static void controls(const char* type) {
@@ -127,21 +128,12 @@ static void engine(bool running,float rpm) {
     on.type=SCS_VALUE_TYPE_bool;on.value_bool.value=running;
     revs.type=SCS_VALUE_TYPE_float;revs.value_float.value=rpm;
     check(powerCallback && rpmCallback,"engine telemetry registered");
-    powerCallback(SCS_TELEMETRY_TRUCK_CHANNEL_engine_enabled,SCS_U32_NIL,&on,nullptr);
-    rpmCallback(SCS_TELEMETRY_TRUCK_CHANNEL_engine_rpm,SCS_U32_NIL,&revs,nullptr);
+    powerCallback(SCS_TELEMETRY_TRUCK_CHANNEL_engine_enabled,SCS_U32_NIL,&on,powerCtx);
+    rpmCallback(SCS_TELEMETRY_TRUCK_CHANNEL_engine_rpm,SCS_U32_NIL,&revs,rpmCtx);
 }
 // Confirmed gears observed when ATS left H mode during the Viper session.
 constexpr std::array autoGears{1,2,3,4,3,5};
-#if !defined(T56_REAL_HOST)
-static unsigned callbackCount=0;
-extern "C" {
-__declspec(dllexport) bool ReShadeRegisterAddon(void*,uint32_t v) {return v==RESHADE_API_VERSION;}
-__declspec(dllexport) void ReShadeUnregisterAddon(void*) {}
-__declspec(dllexport) void ReShadeLogMessage(void*,int,const char* text) {print(text);}
-__declspec(dllexport) void ReShadeRegisterEvent(reshade::addon_event,void* cb){check(cb,"add-on callback");++callbackCount;}
-__declspec(dllexport) void ReShadeUnregisterEvent(reshade::addon_event,void* cb){check(cb,"add-on callback");--callbackCount;}
-}
-#endif
+static bool connected=false;
 template<typename F> static F symbol(HMODULE m,const char* id) {
     auto p=GetProcAddress(m,id);check(p!=nullptr,id);return std::bit_cast<F>(p);
 }
@@ -158,14 +150,18 @@ static HMODULE localModule(const wchar_t* name) {
 static HMODULE sdkHost{};
 #endif
 static void apiTest() {
-    HMODULE reader=localModule(L"viper_t56_reader.dll");
+    HMODULE reader=localModule(L"plugins\\road_trip_shift.dll");
     auto init=symbol<decltype(&scs_telemetry_init)>(reader,"scs_telemetry_init");
     auto done=symbol<decltype(&scs_telemetry_shutdown)>(reader,"scs_telemetry_shutdown");
-    auto read=symbol<int(*)()>(reader,"T56ReadGearV1");
+    check(!GetProcAddress(reader,"TestSelect"),"no test entry in production");
     auto query=symbol<void(*)(Drive*)>(reader,"T56ReadDriveV2");
     Drive state{};
+    auto read=[&](){ Drive s{}; query(&s); return s.gear; };
     scs_telemetry_init_params_v100_t p{};
-    p.common.log=[](scs_log_type_t,scs_string_t){};
+    p.common.log=[](scs_log_type_t,scs_string_t message){
+        if(std::strstr(message,"[T56] Integrated"))connected=true;
+        print(message);
+    };
     p.register_for_event=addEvent;p.register_for_channel=addChannel;
     p.common.game_id="eut2";
     check(init(SCS_TELEMETRY_VERSION_CURRENT,&p)==SCS_RESULT_unsupported,"ATS only");
@@ -184,7 +180,7 @@ static void apiTest() {
     };
     auto publish=[&](int gear) {
         scs_value_t n{};n.type=SCS_VALUE_TYPE_s32;n.value_s32.value=gear;
-        gearCallback("truck.engine.gear",SCS_U32_NIL,&n,nullptr);
+        gearCallback("truck.engine.gear",SCS_U32_NIL,&n,gearCtx);
         event(SCS_TELEMETRY_EVENT_frame_end);
         return read();
     };
@@ -195,6 +191,10 @@ static void apiTest() {
     engine(true,1150);
     publish(1);query(&state);
     check(state.rpm==1150 && state.h && state.gear==1,"reader H mode and RPM");
+    powerCallback(SCS_TELEMETRY_TRUCK_CHANNEL_engine_enabled,SCS_U32_NIL,nullptr,powerCtx);
+    publish(1);query(&state);check(!state.rpm,"missing power clears vibration");
+    gearCallback(SCS_TELEMETRY_TRUCK_CHANNEL_engine_gear,SCS_U32_NIL,nullptr,gearCtx);
+    event(SCS_TELEMETRY_EVENT_frame_end);check(read()==off,"missing gear clears position");
     engine(false,1150);publish(1);query(&state);
     check(state.rpm==0,"engine off overrides stale revs");
     engine(true,NAN);publish(1);query(&state);
@@ -221,20 +221,10 @@ static void apiTest() {
     check(publish(2)==2,"real graphics / simulated 2nd");
     (void)done;
 #else
-    // Load only the read-only export, never initialize RTS or any game-specific code.
-    auto real=localModule(L"rts\\road_trip_shift.dll");
-    check(symbol<int(*)()>(real,"RoadTripShiftT56IntentV1")()==off,"production bridge initially idle");
-    check(!GetProcAddress(real,"TestSelect"),"no test entry in production");
-    FreeLibrary(real);
+    check(!connected,"no ReShade in core-only installation");
     done();check(read()==off,"shutdown");
-    auto gfx=localModule(L"viper_t56.addon64");
-    auto start=symbol<bool(*)(HMODULE,HMODULE)>(gfx,"AddonInit");
-    auto end=symbol<void(*)(HMODULE,HMODULE)>(gfx,"AddonUninit");
-    auto self=GetModuleHandleW(nullptr);
-    check(start(gfx,self) && callbackCount==4,"add-on registration");
-    end(gfx,self);check(callbackCount==0,"add-on cleanup");
-    FreeLibrary(gfx);FreeLibrary(reader);
-    print("Mock SCS and ReShade hosts: both compiled modules loaded and unloaded");
+    FreeLibrary(reader);
+    print("Core-only installation works without ReShade");
 #endif
 }
 
@@ -491,7 +481,8 @@ static void frameTest(Device& d) {
     descriptor.Scaling=DXGI_SCALING_STRETCH;
     // Not attached to any desktop, window or composition tree.
     ok(parent->CreateSwapChainForComposition(d.dev.Get(),&descriptor,nullptr,sc.GetAddressOf()),"offscreen composition");
-    check(GetModuleHandleW(L"viper_t56.addon64"),"ReShade discovered add-on");
+    apiTest(); // Same order as ATS: DX11 device and swap chain before SCS telemetry.
+    check(connected,"integrated ReShade registration");
     unsigned success=0;
     const auto step=[&](int gear,bool verify) {
         Vec tip{};
@@ -521,7 +512,7 @@ static void frameTest(Device& d) {
     auto publishGear=[](int gear) {
         scs_value_t n{};
         n.type=SCS_VALUE_TYPE_s32;n.value_s32.value=gear;
-        gearCallback("truck.engine.gear",SCS_U32_NIL,&n,nullptr);
+        gearCallback("truck.engine.gear",SCS_U32_NIL,&n,gearCtx);
         events[SCS_TELEMETRY_EVENT_frame_end](SCS_TELEMETRY_EVENT_frame_end,nullptr,nullptr);
     };
     auto shift=[&](int gear) {
@@ -543,28 +534,10 @@ static void frameTest(Device& d) {
     for (int i=0;i<12;i++) step(autoGears.front(),i>=10);
     for (size_t i=1;i<autoGears.size();++i) shift(autoGears[i]);
     std::printf("Real ReShade after pause, simulated automatic 1,2,3,4,3,5 without H slot: %u references passed\n",success);
-    auto publisher=localModule(L"road_trip_shift.dll");
-    auto selectGear=symbol<void(*)(int,int)>(publisher,"TestSelect");
-    selectGear(5,6);
-    step(5,true); // A stale request must not affect automatic mode.
-    selectGear(5,5);
     controls(SCS_SHIFTER_TYPE_hshifter);
     shift(1);
-    auto one=step(1,true);
-    selectGear(1,2);
-    auto early=step(1,false);
-    check(early.z>one.z+.0005f && early.z<one.z+.012f,"GPU moves toward second before SCS confirms");
-    Sleep(20);
-    selectGear(2,2);
     shift(2);
     auto two=step(2,true);
-    selectGear(2,1);
-    check(step(2,false).z<two.z-.0005f,"GPU starts unconfirmed return");
-    selectGear(2,2);
-    step(2,false);
-    Sleep(110);
-    step(2,true);
-    FreeLibrary(publisher);
     engine(true,1150);publishGear(2);
     float peak=0;
     for(int n=0;n<28;++n) {
@@ -575,10 +548,18 @@ static void frameTest(Device& d) {
     check(peak>.00015f && peak<.0009f,"hardware idle motion");
     engine(false,1150);publishGear(2);
     step(2,true);
-    std::printf("Hardware H preview %.2f mm before confirmation, rejection, automatic isolation, idle %.3f mm and stop passed\n",
-                (early.z-one.z)*1000,peak*1000);
+    std::printf("Hardware idle %.3f mm and stop passed\n",peak*1000);
     symbol<decltype(&scs_telemetry_shutdown)>(sdkHost,"scs_telemetry_shutdown")();
     FreeLibrary(sdkHost);
+    step(0,true); // No callbacks left after SDK unload
+    connected=false;
+    apiTest();
+    check(connected,"re-register after SDK reload");
+    for(int i=0;i<12;++i) step(2,i>=10);
+    symbol<decltype(&scs_telemetry_shutdown)>(sdkHost,"scs_telemetry_shutdown")();
+    FreeLibrary(sdkHost);
+    step(0,true);
+    print("SDK reload and unload with active graphics device passed");
 #else
     Renderer renderer(print);
     auto oneDraw=[&](int i) {
@@ -641,7 +622,9 @@ int main() {
     _setmode(_fileno(stdin),_O_BINARY);
     motionTest();
     dynamicsTest();
+#ifndef T56_REAL_HOST
     apiTest();
+#endif
     Device d;
     frameTest(d);
     print("PASS");

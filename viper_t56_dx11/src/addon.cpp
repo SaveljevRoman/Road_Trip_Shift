@@ -1,7 +1,6 @@
 #include "dx11.hpp"
 #include <reshade.hpp>
 #include <atomic>
-#include <bit>
 #include <chrono>
 
 namespace {
@@ -15,7 +14,7 @@ std::atomic<api::device*> active{};
 SRWLOCK lock=SRWLOCK_INIT;
 t56::Renderer renderer(note);
 bool failed=false;
-std::atomic<bool> linked{},bridgeLinked{},vibrating{};
+HMODULE registeredHost{};
 int preview=t56::off;
 uint64_t previewAt{};
 unsigned samples{};
@@ -29,29 +28,6 @@ struct Guard {
 uint64_t milliseconds() {
     using namespace std::chrono;
     return uint64_t(duration_cast<std::chrono::milliseconds>(steady_clock::now().time_since_epoch()).count());
-}
-
-t56::Drive driveFromReader() {
-    // The telemetry reader is loaded by the SCS SDK. Borrow a counted reference for this call only.
-    HMODULE reader=nullptr;
-    t56::Drive value{};
-    if (!GetModuleHandleExW(0,L"viper_t56_reader.dll",&reader)) return value;
-    const auto get=std::bit_cast<void(*)(t56::Drive*)>(GetProcAddress(reader,"T56ReadDriveV2"));
-    if(get) get(&value);
-    else if(auto old=std::bit_cast<int(*)()>(GetProcAddress(reader,"T56ReadGearV1"))) value.gear=old();
-    FreeLibrary(reader);
-    if (get && !linked.exchange(true)) note("[T56] SCS reader connected");
-    if(!t56::usable(value.gear)) return {};
-    if(value.rpm && !vibrating.exchange(true)) note("[T56] Engine RPM received. Vibration enabled.");
-    HMODULE rts=nullptr;
-    if(value.h && GetModuleHandleExW(0,L"road_trip_shift.dll",&rts)) {
-        const auto read=std::bit_cast<int(*)()>(GetProcAddress(rts,"RoadTripShiftT56IntentV1"));
-        const int request=read ? read():t56::off;
-        if(t56::usable(request)) value.intent=int8_t(request);
-        FreeLibrary(rts);
-        if(read && !bridgeLinked.exchange(true)) note("[T56] Road Trip Shift H lever connected");
-    }
-    return value;
 }
 
 void trace(t56::Drive drive,uint64_t now) {
@@ -72,7 +48,7 @@ void present(api::command_queue* queue,api::swapchain*,const api::rect*,const ap
     if (!queue) return;
     auto* dev=queue->get_device();
     if (!dev || dev->get_api()!=api::device_api::d3d11) return;
-    const auto drive=driveFromReader();
+    const auto drive=rts_visual::snapshot();
     Guard guard;
     if (failed) return;
     if (active && active!=dev) renderer.clear();
@@ -120,25 +96,45 @@ void closeDevice(api::device* dev) {
 }
 
 extern "C" {
-__declspec(dllexport) const char* NAME="Viper T56 DX11";
-__declspec(dllexport) const char* DESCRIPTION="Visual shift lever for the 2002 Viper GTS. Read-only SCS telemetry.";
+__declspec(dllexport) const char* NAME="Road Trip Shift";
+__declspec(dllexport) const char* DESCRIPTION="Viper GTS 2002 gear lever (DX11)";
+}
 
-__declspec(dllexport) bool AddonInit(HMODULE self,HMODULE host) {
-    if(!reshade::register_addon(self,host)) return false;
+// ATS initializes the SDK after the graphics device. Use only a ReShade
+// already loaded by the process. Do not load a graphics DLL or start a thread.
+bool rts_visual::start(HMODULE self) {
+    if(registeredHost) return true;
+    if(!self || GetModuleHandleW(L"viper_t56.addon64")) return false;
+    HMODULE host=nullptr;
+    for(const auto name:{L"dxgi.dll",L"d3d11.dll",L"ReShade64.dll"}) {
+        const auto candidate=GetModuleHandleW(name);
+        if(candidate && GetProcAddress(candidate,"ReShadeRegisterAddon") &&
+           GetProcAddress(candidate,"ReShadeUnregisterAddon") &&
+           GetProcAddress(candidate,"ReShadeRegisterEvent") &&
+           GetProcAddress(candidate,"ReShadeUnregisterEvent") &&
+           GetProcAddress(candidate,"ReShadeLogMessage")) {
+            host=candidate;
+            break;
+        }
+    }
+    if(!host || !reshade::register_addon(self,host))return false;
+    registeredHost=host;
+    { Guard guard; failed=false; preview=t56::off; samples=0; }
     reshade::register_event<Event::present>(present);
     reshade::register_event<Event::draw_indexed>(draw);
-    reshade::register_event<Event::destroy_swapchain>(reset);
+    reshade::register_event<Event::destroy_swapchain>(::reset);
     reshade::register_event<Event::destroy_device>(closeDevice);
-    note("[T56] DX11 visual v0.2.0 ready (H preview, RPM, revised boot)");
+    note("[T56] Integrated DX11 animation ready");
     return true;
 }
-__declspec(dllexport) void AddonUninit(HMODULE self,HMODULE host) {
-    active=nullptr;
+void rts_visual::stop(HMODULE self) {
+    if(!registeredHost)return;
+    const auto host=registeredHost;
+    registeredHost=nullptr;
+    { Guard guard; failed=true; active=nullptr; renderer.clear(); }
     reshade::unregister_event<Event::draw_indexed>(draw);
     reshade::unregister_event<Event::present>(present);
-    reshade::unregister_event<Event::destroy_swapchain>(reset);
+    reshade::unregister_event<Event::destroy_swapchain>(::reset);
     reshade::unregister_event<Event::destroy_device>(closeDevice);
-    { Guard guard;renderer.clear(); }
     reshade::unregister_addon(self,host);
-}
 }

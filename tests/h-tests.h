@@ -81,9 +81,12 @@ static void test_h_adapter(unsigned char *code,HBench &b){
     keys(true,false,false);
     auto tap=[&](unsigned key,int gear){
         pressed_keys[key]=true;update_outputs(now);assert(tick()==gear*256);
+        assert(rts_visual::read(now)==gear);
         engine_gear=gear;pressed_keys[key]=false;update_outputs(now);
+        assert(rts_visual::read(now)==rts_visual::off);
     };
     tap('U',1);tap('U',2);tap('J',1);tap('M',0);
+    puts("PASS: H preview from the live lever path, cleared on confirmation");
     keys(false,false,false);
     apply_bindings(profile_bindings(drive+gear_profile));
     b.poll();keys(false,false,false);
